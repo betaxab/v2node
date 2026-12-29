@@ -15,23 +15,28 @@ type Writer struct {
 }
 
 type DynamicBucket struct {
-	v atomic.Value // *ratelimit.Bucket
+	v atomic.Pointer[ratelimit.Bucket]
 }
 
 func NewDynamicBucket(rate int64) *DynamicBucket {
-	b := ratelimit.NewBucketWithQuantum(time.Second, rate, rate)
 	d := &DynamicBucket{}
-	d.v.Store(b)
+	d.Update(rate)
 	return d
 }
 
 func (d *DynamicBucket) Get() *ratelimit.Bucket {
-	return d.v.Load().(*ratelimit.Bucket)
+	return d.v.Load()
 }
 
 func (d *DynamicBucket) Update(rate int64) {
-	newB := ratelimit.NewBucketWithQuantum(time.Second, rate, rate)
-	d.v.Store(newB)
+	if rate <= 0 {
+		d.v.Store(nil)
+		return
+	}
+	if current := d.Get(); current != nil && current.Capacity() == rate {
+		return
+	}
+	d.v.Store(ratelimit.NewBucketWithQuantum(time.Second, rate, rate))
 }
 
 func NewRateLimitWriter(writer buf.Writer, limiter *DynamicBucket) buf.Writer {
