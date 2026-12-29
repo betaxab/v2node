@@ -61,56 +61,47 @@ func (vc *V2Core) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo
 		if err != nil {
 			return err
 		}
-		delete(vc.users.uidMap, user)
-		if v, ok := vc.dispatcher.Counter.Load(tag); ok {
-			tc := v.(*counter.TrafficCounter)
-			tc.Delete(user)
-		}
 		vc.dispatcher.UnregisterUser(user)
+		if v, ok := vc.dispatcher.Counter.Load(tag); ok {
+			v.(*counter.TrafficCounter).Retire(user, vc.users.uidMap[user])
+		}
+		delete(vc.users.uidMap, user)
 	}
 	return nil
 }
 
 func (vc *V2Core) GetUserTrafficSlice(tag string, mintraffic int) ([]panel.UserTraffic, error) {
-	trafficSlice := make([]panel.UserTraffic, 0)
+	v, ok := vc.dispatcher.Counter.Load(tag)
+	if !ok {
+		return nil, nil
+	}
+	c := v.(*counter.TrafficCounter)
 	vc.users.mapLock.RLock()
 	defer vc.users.mapLock.RUnlock()
-	if v, ok := vc.dispatcher.Counter.Load(tag); ok {
-		c := v.(*counter.TrafficCounter)
-		c.Counters.Range(func(key, value interface{}) bool {
-			email := key.(string)
-			traffic := value.(*counter.TrafficStorage)
-			up := traffic.UpCounter.Load()
-			down := traffic.DownCounter.Load()
-			if up+down > int64(mintraffic*1000) {
-				traffic.UpCounter.Store(0)
-				traffic.DownCounter.Store(0)
-				if vc.users.uidMap[email] == 0 {
-					c.Delete(email)
-					return true
-				}
-				trafficSlice = append(trafficSlice, panel.UserTraffic{
-					UID:      vc.users.uidMap[email],
-					Upload:   up,
-					Download: down,
-				})
-			}
-			return true
-		})
-		if len(trafficSlice) == 0 {
-			return nil, nil
+
+	// HTTP 客户端按 UID 写入映射，同一批中的旧连接和新用户必须先合并。
+	var result []panel.UserTraffic
+	indices := make(map[int]int)
+	collect := func(uid int, up, down int64) {
+		if uid == 0 || (up == 0 && down == 0) {
+			return
 		}
-		return trafficSlice, nil
+		i, found := indices[uid]
+		if !found {
+			i = len(result)
+			indices[uid] = i
+			result = append(result, panel.UserTraffic{UID: uid})
+		}
+		result[i].Upload += up
+		result[i].Download += down
 	}
-	return nil, nil
+	c.Drain(vc.users.uidMap, int64(mintraffic)*1000, collect)
+	return result, nil
 }
 
 func (v *V2Core) AddUsers(p *AddUsersParams) (added int, err error) {
 	v.users.mapLock.Lock()
 	defer v.users.mapLock.Unlock()
-	for i := range p.Users {
-		v.users.uidMap[format.UserTag(p.Tag, p.Users[i].Uuid)] = p.Users[i].Id
-	}
 	var users []*protocol.User
 	switch p.NodeInfo.Type {
 	case "vmess":
@@ -137,7 +128,7 @@ func (v *V2Core) AddUsers(p *AddUsersParams) (added int, err error) {
 	if err != nil {
 		return 0, fmt.Errorf("get user manager error: %s", err)
 	}
-	for _, u := range users {
+	for i, u := range users {
 		mUser, err := u.ToMemoryUser()
 		if err != nil {
 			return 0, err
@@ -148,6 +139,7 @@ func (v *V2Core) AddUsers(p *AddUsersParams) (added int, err error) {
 		if err != nil {
 			return 0, err
 		}
+		v.users.uidMap[mUser.Email] = p.Users[i].Id
 		v.dispatcher.RegisterUser(mUser)
 	}
 	return len(users), nil

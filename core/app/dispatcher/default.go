@@ -200,8 +200,8 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 			common.Interrupt(inboundLink.Reader)
 			return nil, nil, nil, errors.New("Limited ", user.Email, " by conn or ip")
 		}
-		writer, active := d.trackLink(user, uplinkWriter, outboundLink.Reader)
-		if !active {
+		writer, ts := d.trackLink(sessionInbound.Tag, user, uplinkWriter, outboundLink.Reader)
+		if ts == nil {
 			common.Close(outboundLink.Writer)
 			common.Close(inboundLink.Writer)
 			common.Interrupt(outboundLink.Reader)
@@ -214,7 +214,6 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 			inboundLink.Writer = rate.NewRateLimitWriter(inboundLink.Writer, w)
 			outboundLink.Writer = rate.NewRateLimitWriter(outboundLink.Writer, w)
 		}
-		ts := d.trafficCounter(sessionInbound.Tag).GetCounter(user.Email)
 		upcounter := &counter.XrayTrafficCounter{V: &ts.UpCounter}
 		downcounter := &counter.XrayTrafficCounter{V: &ts.DownCounter}
 		inboundLink.Writer = &dispatcher.SizeStatWriter{
@@ -368,8 +367,8 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			common.Interrupt(outbound.Reader)
 			return errors.New("Limited ", user.Email, " by conn or ip")
 		}
-		writer, active := d.trackLink(user, outbound.Writer, outbound.Reader)
-		if !active {
+		writer, ts := d.trackLink(sessionInbound.Tag, user, outbound.Writer, outbound.Reader)
+		if ts == nil {
 			common.Close(outbound.Writer)
 			common.Interrupt(outbound.Reader)
 			return errors.New("user removed")
@@ -379,7 +378,6 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			sessionInbound.CanSpliceCopy = 3
 			outbound.Writer = rate.NewRateLimitWriter(outbound.Writer, w)
 		}
-		ts := d.trafficCounter(sessionInbound.Tag).GetCounter(user.Email)
 		downcounter := &counter.XrayTrafficCounter{V: &ts.DownCounter}
 		outbound.Reader = &CounterReader{
 			Reader:  &buf.TimeoutWrapperReader{Reader: outbound.Reader},

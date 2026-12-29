@@ -81,7 +81,8 @@ func compareUserList(old, new []panel.UserInfo) (deleted, added, modified []pane
 	}
 
 	for _, u := range new {
-		if o, ok := oldMap[u.Uuid]; !ok {
+		// 同一 UUID 更换 UID 时保留旧记录，先结算原用户，再注册新用户。
+		if o, ok := oldMap[u.Uuid]; !ok || o.Id != u.Id {
 			added = append(added, u)
 		} else {
 			if o.SpeedLimit != u.SpeedLimit || o.DeviceLimit != u.DeviceLimit {

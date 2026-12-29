@@ -1,15 +1,13 @@
 package counter
 
 import (
-	"sync/atomic"
-
 	fstats "github.com/xtls/xray-core/features/stats"
 )
 
 var _ fstats.Counter = (*XrayTrafficCounter)(nil)
 
 type XrayTrafficCounter struct {
-	V *atomic.Int64
+	V *Direction
 }
 
 func (c *XrayTrafficCounter) Value() int64 {
