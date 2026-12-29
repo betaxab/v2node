@@ -62,11 +62,15 @@ func (c *TrafficCounter) Drain(users map[string]int, threshold int64, collect fu
 	c.collectLock.Lock()
 	defer c.collectLock.Unlock()
 	c.Counters.Range(func(key, value any) bool {
+		up, down := value.(*TrafficStorage).drain(threshold)
+		if up == 0 && down == 0 {
+			return true
+		}
 		if uid := users[key.(string)]; uid != 0 {
-			up, down := value.(*TrafficStorage).drain(threshold)
-			if up != 0 || down != 0 {
-				collect(uid, up, down)
-			}
+			collect(uid, up, down)
+		} else {
+			// 已注销用户的尾量由 retired 结算。这里仅清理无归属的活动计数器。
+			c.Counters.CompareAndDelete(key, value)
 		}
 		return true
 	})
