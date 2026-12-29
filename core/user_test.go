@@ -37,8 +37,8 @@ func TestShadowTLSAddUsersUsesOriginalTagUserManager(t *testing.T) {
 	if added != 1 {
 		t.Fatalf("AddUsers() added = %d, want 1", added)
 	}
-	if len(manager.added) != 1 || manager.added[0] != expectedEmail {
-		t.Fatalf("added users = %v, want [%s]", manager.added, expectedEmail)
+	if len(manager.added) != 1 || manager.added[0] != format.RegistrationEmail(expectedEmail, 1) {
+		t.Fatalf("added users = %v, want [%s]", manager.added, format.RegistrationEmail(expectedEmail, 1))
 	}
 	if uid := v.users.uidMap[expectedEmail]; uid != user.Id {
 		t.Fatalf("uidMap[%q] = %d, want %d", expectedEmail, uid, user.Id)
@@ -59,7 +59,9 @@ func TestShadowTLSDelUsersUsesOriginalTagAndDeletesCounters(t *testing.T) {
 	defer restore()
 
 	v := newUserLifecycleTestCore()
-	v.users.uidMap[expectedEmail] = user.Id
+	if _, err := v.AddUsers(&AddUsersParams{Tag: tag, Users: []panel.UserInfo{user}, NodeInfo: shadowTLSUserNodeInfo()}); err != nil {
+		t.Fatal(err)
+	}
 	tc := counter.NewTrafficCounter()
 	tc.Tx(expectedEmail, 1234)
 	tc.Rx(expectedEmail, 5678)
@@ -68,8 +70,8 @@ func TestShadowTLSDelUsersUsesOriginalTagAndDeletesCounters(t *testing.T) {
 	if err := v.DelUsers([]panel.UserInfo{user}, tag, shadowTLSUserNodeInfo()); err != nil {
 		t.Fatalf("DelUsers() error = %v", err)
 	}
-	if len(manager.removed) != 1 || manager.removed[0] != expectedEmail {
-		t.Fatalf("removed users = %v, want [%s]", manager.removed, expectedEmail)
+	if len(manager.removed) != 1 || manager.removed[0] != manager.added[0] {
+		t.Fatalf("removed users = %v, want [%s]", manager.removed, manager.added[0])
 	}
 	if _, ok := v.users.uidMap[expectedEmail]; ok {
 		t.Fatalf("uidMap still contains %q", expectedEmail)
@@ -181,4 +183,40 @@ func (m *fakeUserManager) GetUsers(context.Context) []*protocol.MemoryUser {
 
 func (m *fakeUserManager) GetUsersCount(context.Context) int64 {
 	return int64(len(m.users))
+}
+
+func TestRegistrationAcrossProtocols(t *testing.T) {
+	const tag = "test|reg:node"
+	user := panel.UserInfo{Id: 42, Uuid: "11111111-1111-4111-8111-111111111111"}
+	key := format.UserTag(tag, user.Uuid)
+	for _, kind := range []string{"vmess", "vless", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls"} {
+		t.Run(kind, func(t *testing.T) {
+			manager := newFakeUserManager()
+			defer installUserManagerSeam(t, func(*V2Core, string) (proxy.UserManager, error) { return manager, nil })()
+			v := newUserLifecycleTestCore()
+			info := &panel.NodeInfo{Type: kind, Common: &panel.CommonNode{Cipher: "aes-128-gcm"}}
+			params := &AddUsersParams{Tag: tag, Users: []panel.UserInfo{user}, NodeInfo: info}
+			for i := 0; i < 2; i++ {
+				if _, err := v.AddUsers(params); err != nil {
+					t.Fatal(err)
+				}
+				email, ok := v.dispatcher.RegisteredEmail(key)
+				if !ok || manager.users[email] == nil || format.UserTagFromEmail(email) != key || v.users.uidMap[key] != user.Id {
+					t.Fatalf("incorrect registration %q", email)
+				}
+				if i == 1 && manager.added[0] == email {
+					t.Fatal("registration reused after removal")
+				}
+				if _, err := v.AddUsers(params); err == nil {
+					t.Fatal("duplicate registration accepted")
+				}
+				if err := v.DelUsers(params.Users, tag, info); err != nil {
+					t.Fatal(err)
+				}
+				if _, ok := v.dispatcher.RegisteredEmail(key); ok || len(manager.users) != 0 || manager.removed[i] != email {
+					t.Fatal("stale registration after removal")
+				}
+			}
+		})
+	}
 }

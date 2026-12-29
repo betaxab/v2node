@@ -1,117 +1,117 @@
 package dispatcher
 
 import (
+	"context"
 	"sync"
 
 	"github.com/wyx2685/v2node/common/counter"
+	"github.com/wyx2685/v2node/common/format"
+	"github.com/wyx2685/v2node/common/rate"
+	"github.com/wyx2685/v2node/limiter"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
-	"github.com/xtls/xray-core/proxy/anytls"
-	hyaccount "github.com/xtls/xray-core/proxy/hysteria/account"
-	"github.com/xtls/xray-core/proxy/tuic"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
-type ManagedWriter struct {
-	writer  buf.Writer
-	manager *LinkManager
-}
-
-func (w *ManagedWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
-	return w.writer.WriteMultiBuffer(mb)
-}
-
-func (w *ManagedWriter) Close() error {
-	w.manager.RemoveWriter(w)
-	return common.Close(w.writer)
-}
-
+// 每次注册独享一个取消信号。同名用户重加时，旧流仍绑定原来的信号。
 type LinkManager struct {
-	user   *protocol.MemoryUser
-	links  map[*ManagedWriter]buf.Reader
-	mu     sync.RWMutex
-	closed bool
+	email  string
+	ctx    context.Context
+	cancel context.CancelFunc
+	mu     sync.Mutex
 }
 
-// TUIC and AnyTLS do not attach an account cancellation context to streams.
-func needsLinkTracking(user *protocol.MemoryUser) bool {
-	switch user.Account.(type) {
-	case *tuic.MemoryAccount, *anytls.MemoryAccount:
-		return true
-	default:
-		return false
-	}
-}
-
-func (d *DefaultDispatcher) RegisterUser(user *protocol.MemoryUser) {
-	manager := &LinkManager{user: user}
-	if old, ok := d.linkManagers.Swap(user.Email, manager); ok {
+func (d *DefaultDispatcher) RegisterUser(email string) {
+	ctx, cancel := context.WithCancel(context.Background())
+	manager := &LinkManager{email: email, ctx: ctx, cancel: cancel}
+	if old, ok := d.linkManagers.Swap(format.UserTagFromEmail(email), manager); ok {
 		old.(*LinkManager).CloseAll()
 	}
 }
 
-func (d *DefaultDispatcher) UnregisterUser(email string) {
-	if old, ok := d.linkManagers.LoadAndDelete(email); ok {
-		old.(*LinkManager).CloseAll()
-	}
-}
-
-// Hysteria2 的端口变体会复制用户，但仍共享该次注册的取消上下文。
-func (m *LinkManager) matches(user *protocol.MemoryUser) bool {
-	if m.user == user {
-		return true
-	}
-	original, ok := m.user.Account.(*hyaccount.MemoryAccount)
-	variant, isHy := user.Account.(*hyaccount.MemoryAccount)
-	return ok && isHy && original.Ctx != nil && original.Ctx == variant.Ctx
-}
-
-// 在注销关闭当前用户之前绑定计数器，防止旧连接在删除后创建新的计数器。
-func (d *DefaultDispatcher) trackLink(tag string, user *protocol.MemoryUser, writer buf.Writer, reader buf.Reader) (buf.Writer, *counter.TrafficStorage) {
-	value, ok := d.linkManagers.Load(user.Email)
+func (d *DefaultDispatcher) RegisteredEmail(userTag string) (string, bool) {
+	value, ok := d.linkManagers.Load(userTag)
 	if !ok {
-		return nil, nil
+		return "", false
 	}
-	manager := value.(*LinkManager)
-	manager.mu.Lock()
-	defer manager.mu.Unlock()
-	if manager.closed || !manager.matches(user) {
-		return nil, nil
-	}
-	storage := d.trafficCounter(tag).GetCounter(user.Email)
-	if !needsLinkTracking(user) {
-		return writer, storage
-	}
-	if manager.links == nil {
-		manager.links = make(map[*ManagedWriter]buf.Reader)
-	}
-	managed := &ManagedWriter{writer: writer, manager: manager}
-	manager.links[managed] = reader
-	return managed, storage
+	return value.(*LinkManager).email, true
 }
 
-func (m *LinkManager) RemoveWriter(writer *ManagedWriter) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if !m.closed {
-		delete(m.links, writer)
+func (d *DefaultDispatcher) UnregisterUser(userTag string) {
+	if old, ok := d.linkManagers.LoadAndDelete(userTag); ok {
+		old.(*LinkManager).CloseAll()
 	}
 }
 
 func (m *LinkManager) CloseAll() {
 	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return
+	defer m.mu.Unlock()
+	m.cancel()
+}
+
+type userLink struct {
+	registration context.Context
+	storage      *counter.TrafficStorage
+	bucket       *rate.DynamicBucket
+}
+
+// 在同一把锁内校验注册代次、检查设备并绑定计数器，旧连接不能占用新用户的额度。
+func (d *DefaultDispatcher) trackLink(in *session.Inbound) (*userLink, error) {
+	key := format.UserTagFromEmail(in.User.Email)
+	value, ok := d.linkManagers.Load(key)
+	if !ok {
+		return nil, errors.New("user removed")
 	}
-	m.closed = true
+	manager := value.(*LinkManager)
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	if manager.ctx.Err() != nil || manager.email != in.User.Email {
+		return nil, errors.New("user removed")
+	}
+	limit, err := limiter.GetLimiter(in.Tag)
+	if err != nil {
+		return nil, errors.New("get limiter ", in.Tag, " error: ", err)
+	}
+	bucket, rejected := limit.CheckLimit(key, in.Source.Address.IP().String(), in.Source.Network == net.Network_TCP)
+	if rejected {
+		return nil, errors.New("Limited ", key, " by conn or ip")
+	}
+	return &userLink{registration: manager.ctx, storage: d.trafficCounter(in.Tag).GetCounter(key), bucket: bucket}, nil
+}
 
-	links := m.links
-	m.links = nil
-	m.mu.Unlock()
+// 保留原会话上下文。只在用户注销时中断阻塞的 I/O，流正常结束时解除回调。
+func (l *userLink) bind(parent context.Context, interrupt func()) (context.Context, func()) {
+	if l == nil {
+		return parent, func() {}
+	}
+	ctx, cancel := context.WithCancel(parent)
+	stop := context.AfterFunc(l.registration, func() {
+		cancel()
+		interrupt()
+	})
+	if l.registration.Err() != nil {
+		cancel()
+	}
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
 
-	for w, r := range links {
-		common.Close(w.writer)
-		common.Interrupt(r)
+// 某些读写包装器不支持中断。仅当底层连接明确属于这个注册代次时才关闭它。
+func streamInterrupt(in *session.Inbound, reader buf.Reader, writer buf.Writer) func() {
+	conn := stat.TryUnwrapStatsConn(in.Conn)
+	if owned, ok := conn.(interface{ User() *protocol.MemoryUser }); ok {
+		if user := owned.User(); user != nil && user.Email == in.User.Email {
+			return func() { _ = conn.Close() }
+		}
+	}
+	return func() {
+		common.Interrupt(reader)
+		common.Interrupt(writer)
 	}
 }

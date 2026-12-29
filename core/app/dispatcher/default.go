@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/wyx2685/v2node/common/counter"
+	"github.com/wyx2685/v2node/common/format"
 	"github.com/wyx2685/v2node/common/rate"
-	"github.com/wyx2685/v2node/limiter"
 
 	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/common"
@@ -144,7 +144,15 @@ func (*DefaultDispatcher) Start() error {
 }
 
 // Close implements common.Closable.
-func (*DefaultDispatcher) Close() error { return nil }
+func (d *DefaultDispatcher) Close() error {
+	d.linkManagers.Range(func(key, value any) bool {
+		if d.linkManagers.CompareAndDelete(key, value) {
+			value.(*LinkManager).CloseAll()
+		}
+		return true
+	})
+	return nil
+}
 
 // 两个调度入口必须持有同一个节点计数器，避免并发首连覆盖正在使用的实例。
 func (d *DefaultDispatcher) trafficCounter(tag string) *counter.TrafficCounter {
@@ -155,7 +163,7 @@ func (d *DefaultDispatcher) trafficCounter(tag string) *counter.TrafficCounter {
 	return value.(*counter.TrafficCounter)
 }
 
-func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *transport.Link, *limiter.Limiter, error) {
+func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *transport.Link, *userLink, error) {
 	opt := pipe.OptionsFromContext(ctx)
 	uplinkReader, uplinkWriter := pipe.New(opt...)
 	downlinkReader, downlinkWriter := pipe.New(opt...)
@@ -170,49 +178,23 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 		Writer: downlinkWriter,
 	}
 
-	sessionInbound := session.InboundFromContext(ctx)
-	var user *protocol.MemoryUser
-	if sessionInbound != nil {
-		user = sessionInbound.User
-	}
-
-	var limit *limiter.Limiter
-	var err error
-	if user != nil && len(user.Email) > 0 {
-		limit, err = limiter.GetLimiter(sessionInbound.Tag)
+	var binding *userLink
+	if sessionInbound := session.InboundFromContext(ctx); sessionInbound != nil && sessionInbound.User != nil && sessionInbound.User.Email != "" {
+		var err error
+		binding, err = d.trackLink(sessionInbound)
 		if err != nil {
-			errors.LogInfo(ctx, "get limiter ", sessionInbound.Tag, " error: ", err)
+			errors.LogInfo(ctx, err)
 			common.Close(outboundLink.Writer)
 			common.Close(inboundLink.Writer)
 			common.Interrupt(outboundLink.Reader)
 			common.Interrupt(inboundLink.Reader)
-			return nil, nil, nil, errors.New("get limiter ", sessionInbound.Tag, " error: ", err)
+			return nil, nil, nil, err
 		}
-		// Speed Limit and Device Limit
-		w, reject := limit.CheckLimit(user.Email,
-			sessionInbound.Source.Address.IP().String(),
-			sessionInbound.Source.Network == net.Network_TCP)
-		if reject {
-			errors.LogInfo(ctx, "Limited ", user.Email, " by conn or ip")
-			common.Close(outboundLink.Writer)
-			common.Close(inboundLink.Writer)
-			common.Interrupt(outboundLink.Reader)
-			common.Interrupt(inboundLink.Reader)
-			return nil, nil, nil, errors.New("Limited ", user.Email, " by conn or ip")
-		}
-		writer, ts := d.trackLink(sessionInbound.Tag, user, uplinkWriter, outboundLink.Reader)
-		if ts == nil {
-			common.Close(outboundLink.Writer)
-			common.Close(inboundLink.Writer)
-			common.Interrupt(outboundLink.Reader)
-			common.Interrupt(inboundLink.Reader)
-			return nil, nil, nil, errors.New("user removed")
-		}
-		inboundLink.Writer = writer
+		ts, w := binding.storage, binding.bucket
 		if w != nil {
 			sessionInbound.CanSpliceCopy = 3
-			inboundLink.Writer = rate.NewRateLimitWriter(inboundLink.Writer, w)
-			outboundLink.Writer = rate.NewRateLimitWriter(outboundLink.Writer, w)
+			inboundLink.Writer = rate.NewRateLimitWriter(binding.registration, inboundLink.Writer, w)
+			outboundLink.Writer = rate.NewRateLimitWriter(binding.registration, outboundLink.Writer, w)
 		}
 		upcounter := &counter.XrayTrafficCounter{V: &ts.UpCounter}
 		downcounter := &counter.XrayTrafficCounter{V: &ts.DownCounter}
@@ -226,7 +208,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 		}
 	}
 
-	return inboundLink, outboundLink, limit, nil
+	return inboundLink, outboundLink, binding, nil
 }
 
 func (d *DefaultDispatcher) shouldOverride(ctx context.Context, result SniffResult, request session.SniffingRequest, destination net.Destination) bool {
@@ -282,14 +264,19 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 		ctx = session.ContextWithContent(ctx, content)
 	}
 	sniffingRequest := content.SniffingRequest
-	inbound, outbound, _, err := d.getLink(ctx)
+	inbound, outbound, binding, err := d.getLink(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if !sniffingRequest.Enabled {
-		go d.routedDispatch(ctx, outbound, destination)
-	} else {
-		go func() {
+	// 嗅探期间会替换 outbound.Reader，提前保存原始管道的两端。
+	up, down := outbound.Reader, inbound.Reader
+	ctx, release := binding.bind(ctx, func() {
+		common.Interrupt(up)
+		common.Interrupt(down)
+	})
+	go func() {
+		defer release()
+		if sniffingRequest.Enabled {
 			cReader := &cachedReader{
 				reader: outbound.Reader.(*pipe.Reader),
 			}
@@ -316,9 +303,9 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 					ob.Target = destination
 				}
 			}
-			d.routedDispatch(ctx, outbound, destination)
-		}()
-	}
+		}
+		d.routedDispatch(ctx, outbound, destination)
+	}()
 	return inbound, nil
 }
 
@@ -341,42 +328,21 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 		ctx = session.ContextWithContent(ctx, content)
 	}
 
-	sessionInbound := session.InboundFromContext(ctx)
-	var user *protocol.MemoryUser
-	if sessionInbound != nil {
-		user = sessionInbound.User
-	}
-
-	var limit *limiter.Limiter
-	var err error
-	if user != nil && len(user.Email) > 0 {
-		limit, err = limiter.GetLimiter(sessionInbound.Tag)
+	if sessionInbound := session.InboundFromContext(ctx); sessionInbound != nil && sessionInbound.User != nil && sessionInbound.User.Email != "" {
+		binding, err := d.trackLink(sessionInbound)
 		if err != nil {
-			errors.LogInfo(ctx, "get limiter ", sessionInbound.Tag, " error: ", err)
+			errors.LogInfo(ctx, err)
 			common.Close(outbound.Writer)
 			common.Interrupt(outbound.Reader)
-			return errors.New("get limiter ", sessionInbound.Tag, " error: ", err)
+			return err
 		}
-		// Speed Limit and Device Limit
-		w, reject := limit.CheckLimit(user.Email,
-			sessionInbound.Source.Address.IP().String(),
-			sessionInbound.Source.Network == net.Network_TCP)
-		if reject {
-			errors.LogInfo(ctx, "Limited ", user.Email, " by conn or ip")
-			common.Close(outbound.Writer)
-			common.Interrupt(outbound.Reader)
-			return errors.New("Limited ", user.Email, " by conn or ip")
-		}
-		writer, ts := d.trackLink(sessionInbound.Tag, user, outbound.Writer, outbound.Reader)
-		if ts == nil {
-			common.Close(outbound.Writer)
-			common.Interrupt(outbound.Reader)
-			return errors.New("user removed")
-		}
-		outbound.Writer = writer
+		var release func()
+		ctx, release = binding.bind(ctx, streamInterrupt(sessionInbound, outbound.Reader, outbound.Writer))
+		defer release()
+		ts, w := binding.storage, binding.bucket
 		if w != nil {
 			sessionInbound.CanSpliceCopy = 3
-			outbound.Writer = rate.NewRateLimitWriter(outbound.Writer, w)
+			outbound.Writer = rate.NewRateLimitWriter(binding.registration, outbound.Writer, w)
 		}
 		downcounter := &counter.XrayTrafficCounter{V: &ts.DownCounter}
 		outbound.Reader = &CounterReader{
@@ -481,13 +447,29 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, netw
 	return contentResult, contentErr
 }
 
+// 仅在路由视图中还原业务标识，保留原始会话的注册代次供后续调度校验。
+func userRoutingContext(ctx context.Context) routing.Context {
+	if in := session.InboundFromContext(ctx); in != nil && in.User != nil {
+		inbound, user := *in, *in.User
+		user.Email = format.UserTagFromEmail(user.Email)
+		inbound.User = &user
+		ctx = session.ContextWithInbound(ctx, &inbound)
+	}
+	return routing_session.AsRoutingContext(ctx)
+}
+
 func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination) {
+	if ctx.Err() != nil {
+		common.Interrupt(link.Reader)
+		common.Interrupt(link.Writer)
+		return
+	}
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 
 	var handler outbound.Handler
 
-	routingLink := routing_session.AsRoutingContext(ctx)
+	routingLink := userRoutingContext(ctx)
 	inTag := routingLink.GetInboundTag()
 	isPickRoute := 0
 	if forcedOutboundTag := session.GetForcedOutboundTagFromContext(ctx); forcedOutboundTag != "" {
@@ -536,7 +518,9 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 	}
 
 	ob.Tag = handler.Tag()
-	if accessMessage := log.AccessMessageFromContext(ctx); accessMessage != nil {
+	if original := log.AccessMessageFromContext(ctx); original != nil {
+		accessMessage := *original
+		accessMessage.Email = format.UserTagFromEmail(original.Email)
 		if tag := handler.Tag(); tag != "" {
 			if inTag == "" {
 				accessMessage.Detour = tag
@@ -548,7 +532,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 				accessMessage.Detour = inTag + " >> " + tag
 			}
 		}
-		log.Record(accessMessage)
+		log.Record(&accessMessage)
 	}
 
 	handler.Dispatch(ctx, link)

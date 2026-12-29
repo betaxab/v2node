@@ -50,13 +50,16 @@ func (vc *V2Core) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo
 	if err != nil {
 		return fmt.Errorf("get user manager error: %s", err)
 	}
-	var user string
 	vc.users.mapLock.Lock()
 	defer vc.users.mapLock.Unlock()
 	for i := range users {
-		user = format.UserTag(tag, users[i].Uuid)
+		user := format.UserTag(tag, users[i].Uuid)
+		email, ok := vc.dispatcher.RegisteredEmail(user)
+		if !ok {
+			continue
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		err = userManager.RemoveUser(ctx, user)
+		err = userManager.RemoveUser(ctx, email)
 		cancel()
 		if err != nil {
 			return err
@@ -129,18 +132,23 @@ func (v *V2Core) AddUsers(p *AddUsersParams) (added int, err error) {
 		return 0, fmt.Errorf("get user manager error: %s", err)
 	}
 	for i, u := range users {
+		if _, ok := v.dispatcher.RegisteredEmail(u.Email); ok {
+			return 0, fmt.Errorf("user %s already registered", u.Email)
+		}
 		mUser, err := u.ToMemoryUser()
 		if err != nil {
 			return 0, err
 		}
+		v.users.generation++
+		mUser.Email = format.RegistrationEmail(u.Email, v.users.generation)
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		err = man.AddUser(ctx, mUser)
 		cancel()
 		if err != nil {
 			return 0, err
 		}
-		v.users.uidMap[mUser.Email] = p.Users[i].Id
-		v.dispatcher.RegisterUser(mUser)
+		v.users.uidMap[u.Email] = p.Users[i].Id
+		v.dispatcher.RegisterUser(mUser.Email)
 	}
 	return len(users), nil
 }

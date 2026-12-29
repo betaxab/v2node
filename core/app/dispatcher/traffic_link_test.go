@@ -8,12 +8,15 @@ import (
 	"testing"
 
 	panel "github.com/wyx2685/v2node/api/v2board"
+	"github.com/wyx2685/v2node/common/format"
 	"github.com/wyx2685/v2node/limiter"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/features/routing"
+	routing_session "github.com/xtls/xray-core/features/routing/session"
 	hyaccount "github.com/xtls/xray-core/proxy/hysteria/account"
 	"github.com/xtls/xray-core/transport"
 )
@@ -27,12 +30,36 @@ type testOutbound struct{ outbound.Handler }
 func (testOutbound) Tag() string                               { return "test" }
 func (testOutbound) Dispatch(context.Context, *transport.Link) {}
 
+type testRouter struct {
+	routing.DefaultRouter
+	t *testing.T
+}
+
+func (r testRouter) PickRoute(ctx routing.Context) (routing.Route, error) {
+	if _, ok := ctx.(*routing_session.Context); !ok {
+		r.t.Error("lost Xray session metadata")
+	}
+	if ctx.GetUser() != "a|one" {
+		r.t.Errorf("registration leaked into route: %q", ctx.GetUser())
+	}
+	return r.DefaultRouter.PickRoute(ctx)
+}
+
 func TestBothDispatchPaths(t *testing.T) {
 	limiter.Init()
-	limiter.AddLimiter("hysteria2", "a", []panel.UserInfo{{Id: 7, Uuid: "one"}}, nil)
-	d := &DefaultDispatcher{ohm: testOutbounds{}}
-	user := &protocol.MemoryUser{Email: "a|one", Account: &hyaccount.MemoryAccount{Ctx: t.Context()}}
-	d.RegisterUser(user)
+	limit := limiter.AddLimiter("hysteria2", "a", []panel.UserInfo{{Id: 7, Uuid: "one"}}, nil)
+	d := &DefaultDispatcher{ohm: testOutbounds{}, router: testRouter{t: t}}
+	const key = "a|one"
+	registered := &protocol.MemoryUser{Email: format.RegistrationEmail(key, 1), Account: &hyaccount.MemoryAccount{Auth: "11111111-1111-0000-8111-111111111111"}}
+	validator := hyaccount.NewValidator()
+	if err := validator.Add(registered); err != nil {
+		t.Fatal(err)
+	}
+	d.RegisterUser(registered.Email)
+	user := validator.Get("11111111-1111-0001-8111-111111111111")
+	if user == nil || user == registered || user.Email != registered.Email {
+		t.Fatal("expected a derived Hysteria2 user")
+	}
 	dest := net.UDPDestination(net.LocalHostIP, 1234)
 	var wg sync.WaitGroup
 	start := make(chan struct{})
@@ -73,20 +100,25 @@ func TestBothDispatchPaths(t *testing.T) {
 	}
 	close(start)
 	wg.Wait()
+	if user.Email != registered.Email {
+		t.Fatal("routing changed the original session user")
+	}
 	c := d.trafficCounter("a")
-	if c.GetUpCount(user.Email) != 160 || c.GetDownCount(user.Email) != 128 {
-		t.Fatalf("up=%d down=%d", c.GetUpCount(user.Email), c.GetDownCount(user.Email))
+	if c.GetUpCount(key) != 160 || c.GetDownCount(key) != 128 {
+		t.Fatalf("up=%d down=%d", c.GetUpCount(key), c.GetDownCount(key))
 	}
-	variant := &protocol.MemoryUser{Email: user.Email, Account: &hyaccount.MemoryAccount{Ctx: t.Context()}}
-	if _, s := d.trackLink("a", variant, nil, nil); s == nil {
-		t.Fatal("port variant rejected")
+	if err := validator.DelByEmail(registered.Email); err != nil {
+		t.Fatal(err)
 	}
-	d.UnregisterUser(user.Email)
-	c.Retire(user.Email, 7)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	d.RegisterUser(&protocol.MemoryUser{Email: user.Email, Account: &hyaccount.MemoryAccount{Ctx: ctx}})
-	if _, s := d.trackLink("a", user, nil, nil); s != nil || c.Len() != 0 {
+	d.UnregisterUser(key)
+	c.Retire(key, 7)
+	limit.GetOnlineDevice()
+	d.RegisterUser(format.RegistrationEmail(key, 2))
+	in := &session.Inbound{User: user, Tag: "a", Source: dest}
+	if s, err := d.trackLink(in); err == nil || s != nil || c.Len() != 0 {
 		t.Fatal("stale connection acquired new user's counter")
+	}
+	if online, _ := limit.GetOnlineDevice(); len(*online) != 0 {
+		t.Fatal("stale connection consumed device quota")
 	}
 }

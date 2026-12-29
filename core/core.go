@@ -41,8 +41,9 @@ type V2Core struct {
 }
 
 type UserMap struct {
-	uidMap  map[string]int
-	mapLock sync.RWMutex
+	uidMap     map[string]int
+	generation uint64 // 由 mapLock 保护，每次注册分配新代次。
+	mapLock    sync.RWMutex
 }
 
 func New(config *conf.Conf) *V2Core {
