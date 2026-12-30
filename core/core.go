@@ -31,7 +31,8 @@ type V2Core struct {
 	ReloadCh   chan struct{}
 	access     sync.Mutex
 	Server     *core.Instance
-	users      *UserMap
+	userMu     sync.Mutex // 串行修改 Xray 用户和对应的节点注册。
+	generation uint64
 	ihm        inbound.Manager
 	ohm        outbound.Manager
 	dispatcher *dispatcher.DefaultDispatcher
@@ -40,18 +41,9 @@ type V2Core struct {
 	shadowTLSRuntimes map[string]*shadowTLSRuntime
 }
 
-type UserMap struct {
-	uidMap     map[string]int
-	generation uint64 // 由 mapLock 保护，每次注册分配新代次。
-	mapLock    sync.RWMutex
-}
-
 func New(config *conf.Conf) *V2Core {
 	core := &V2Core{
-		Config: config,
-		users: &UserMap{
-			uidMap: make(map[string]int),
-		},
+		Config:            config,
 		shadowTLSRuntimes: make(map[string]*shadowTLSRuntime),
 	}
 	return core

@@ -13,7 +13,6 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/wyx2685/v2node/conf"
 	"github.com/wyx2685/v2node/core"
-	"github.com/wyx2685/v2node/limiter"
 	"github.com/wyx2685/v2node/node"
 )
 
@@ -78,8 +77,6 @@ func serverHandle(_ *cobra.Command, _ []string) {
 			}
 		}()
 	}
-	//init limiter
-	limiter.Init()
 	//get node info
 	nodes, err := node.New(c.NodeConfigs)
 	if err != nil {

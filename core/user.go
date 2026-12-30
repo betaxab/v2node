@@ -8,7 +8,6 @@ import (
 	"time"
 
 	panel "github.com/wyx2685/v2node/api/v2board"
-	"github.com/wyx2685/v2node/common/counter"
 	"github.com/wyx2685/v2node/common/format"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
@@ -50,11 +49,15 @@ func (vc *V2Core) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo
 	if err != nil {
 		return fmt.Errorf("get user manager error: %s", err)
 	}
-	vc.users.mapLock.Lock()
-	defer vc.users.mapLock.Unlock()
+	vc.userMu.Lock()
+	defer vc.userMu.Unlock()
+	node := vc.dispatcher.Node(tag)
+	if node == nil {
+		return nil
+	}
 	for i := range users {
 		user := format.UserTag(tag, users[i].Uuid)
-		email, ok := vc.dispatcher.RegisteredEmail(user)
+		email, _, ok := node.Registration(user)
 		if !ok {
 			continue
 		}
@@ -64,23 +67,16 @@ func (vc *V2Core) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo
 		if err != nil {
 			return err
 		}
-		vc.dispatcher.UnregisterUser(user)
-		if v, ok := vc.dispatcher.Counter.Load(tag); ok {
-			v.(*counter.TrafficCounter).Retire(user, vc.users.uidMap[user])
-		}
-		delete(vc.users.uidMap, user)
+		node.UnregisterUser(user)
 	}
 	return nil
 }
 
 func (vc *V2Core) GetUserTrafficSlice(tag string, mintraffic int) ([]panel.UserTraffic, error) {
-	v, ok := vc.dispatcher.Counter.Load(tag)
-	if !ok {
+	node := vc.dispatcher.Node(tag)
+	if node == nil {
 		return nil, nil
 	}
-	c := v.(*counter.TrafficCounter)
-	vc.users.mapLock.RLock()
-	defer vc.users.mapLock.RUnlock()
 
 	// HTTP 客户端按 UID 写入映射，同一批中的旧连接和新用户必须先合并。
 	var result []panel.UserTraffic
@@ -98,13 +94,13 @@ func (vc *V2Core) GetUserTrafficSlice(tag string, mintraffic int) ([]panel.UserT
 		result[i].Upload += up
 		result[i].Download += down
 	}
-	c.Drain(vc.users.uidMap, int64(mintraffic)*1000, collect)
+	node.DrainTraffic(int64(mintraffic)*1000, collect)
 	return result, nil
 }
 
 func (v *V2Core) AddUsers(p *AddUsersParams) (added int, err error) {
-	v.users.mapLock.Lock()
-	defer v.users.mapLock.Unlock()
+	v.userMu.Lock()
+	defer v.userMu.Unlock()
 	var users []*protocol.User
 	switch p.NodeInfo.Type {
 	case "vmess":
@@ -131,24 +127,33 @@ func (v *V2Core) AddUsers(p *AddUsersParams) (added int, err error) {
 	if err != nil {
 		return 0, fmt.Errorf("get user manager error: %s", err)
 	}
+	node := v.dispatcher.EnsureNode(p.Tag, p.NodeInfo.Type, len(users))
 	for i, u := range users {
-		if _, ok := v.dispatcher.RegisteredEmail(u.Email); ok {
+		if _, _, ok := node.Registration(u.Email); ok {
 			return 0, fmt.Errorf("user %s already registered", u.Email)
 		}
 		mUser, err := u.ToMemoryUser()
 		if err != nil {
 			return 0, err
 		}
-		v.users.generation++
-		mUser.Email = format.RegistrationEmail(u.Email, v.users.generation)
+		v.generation++
+		mUser.Email = format.RegistrationEmail(u.Email, v.generation)
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		err = man.AddUser(ctx, mUser)
 		cancel()
 		if err != nil {
 			return 0, err
 		}
-		v.users.uidMap[u.Email] = p.Users[i].Id
-		v.dispatcher.RegisterUser(mUser.Email)
+		if err := node.RegisterUser(mUser.Email, p.Users[i]); err != nil {
+			// 节点可能在 Xray 添加用户期间关闭，不能留下只有入站可见的注册。
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			removeErr := man.RemoveUser(ctx, mUser.Email)
+			cancel()
+			if removeErr != nil {
+				return 0, fmt.Errorf("register user: %w, rollback: %w", err, removeErr)
+			}
+			return 0, err
+		}
 	}
 	return len(users), nil
 }

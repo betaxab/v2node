@@ -33,10 +33,8 @@ func trafficCore(t *testing.T) (*V2Core, *counter.TrafficCounter) {
 	v := New(nil)
 	v.ihm = testManager{}
 	v.dispatcher = &dispatcher.DefaultDispatcher{}
-	c := counter.NewTrafficCounter()
-	v.dispatcher.Counter.Store("node", c)
 	addTrafficUser(t, v, 7)
-	return v, c
+	return v, &v.dispatcher.Node("node").Traffic
 }
 
 func addTrafficUser(t *testing.T, v *V2Core, id int) {

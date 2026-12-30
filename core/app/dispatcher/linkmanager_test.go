@@ -37,13 +37,19 @@ func (h linkHandler) Dispatch(ctx context.Context, l *transport.Link) { h.handle
 
 func testLinks(t *testing.T, handle func(context.Context, *transport.Link)) *DefaultDispatcher {
 	t.Helper()
-	limiter.Init()
-	limiter.AddLimiter("test", "a", []panel.UserInfo{{Id: 7, Uuid: "one", SpeedLimit: 1}, {Id: 8, Uuid: "two"}}, nil)
 	d := &DefaultDispatcher{ohm: linkOutbounds{handle: handle}}
-	d.RegisterUser(format.RegistrationEmail("a|one", 1))
-	d.RegisterUser(format.RegistrationEmail("a|two", 2))
+	node := d.EnsureNode("a", "test", 2)
+	registerTestUser(t, node, panel.UserInfo{Id: 7, Uuid: "one", SpeedLimit: 1}, 1)
+	registerTestUser(t, node, panel.UserInfo{Id: 8, Uuid: "two"}, 2)
 	t.Cleanup(func() { d.Close() })
 	return d
+}
+
+func registerTestUser(t testing.TB, node *limiter.Limiter, info panel.UserInfo, generation uint64) {
+	t.Helper()
+	if err := node.RegisterUser(format.RegistrationEmail(format.UserTag("a", info.Uuid), generation), info); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func awaitSignal(t *testing.T, signal <-chan struct{}) {
@@ -52,6 +58,23 @@ func awaitSignal(t *testing.T, signal <-chan struct{}) {
 	case <-signal:
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for stream")
+	}
+}
+
+func checkRetiredUpload(t *testing.T, node *limiter.Limiter, want int64) {
+	t.Helper()
+	if node.Traffic.Len() != 0 {
+		t.Fatal("retired counter still active")
+	}
+	var got int64
+	node.DrainTraffic(1000, func(uid int, up, down int64) {
+		if uid != 7 || down != 0 {
+			t.Fatalf("unexpected retired traffic uid=%d down=%d", uid, down)
+		}
+		got += up
+	})
+	if got != want {
+		t.Fatalf("retired upload = %d, want %d", got, want)
 	}
 }
 
@@ -82,14 +105,12 @@ func TestDispatchCancelsBothPipes(t *testing.T) {
 		t.Fatal(err)
 	}
 	awaitSignal(t, started)
-	d.UnregisterUser("a|one")
+	d.Node("a").UnregisterUser("a|one")
 	awaitSignal(t, finished)
 	if _, err := l.Reader.ReadMultiBuffer(); err == nil {
 		t.Error("downlink still readable")
 	}
-	if got := d.trafficCounter("a").GetUpCount("a|one"); got != 2 {
-		t.Fatalf("uploaded %d", got)
-	}
+	checkRetiredUpload(t, d.Node("a"), 2)
 }
 
 // 让 Xray 的 TUIC 入站自己构造不带 Close 的 UDP 读写包装器。
@@ -143,16 +164,14 @@ func TestTUICBlockedUDPRead(t *testing.T) {
 		}
 	}()
 	awaitSignal(t, packet.reading)
-	d.UnregisterUser("a|one")
+	d.Node("a").UnregisterUser("a|one")
 	awaitSignal(t, done)
-	if got := d.trafficCounter("a").GetUpCount("a|one"); got != 3 {
-		t.Fatalf("uploaded %d", got)
-	}
+	checkRetiredUpload(t, d.Node("a"), 3)
 }
 
 func TestRegistrationCancellationIsolation(t *testing.T) {
 	d := testLinks(t, nil)
-	bind := func(email string) *userLink {
+	bind := func(email string) *limiter.Admission {
 		t.Helper()
 		l, err := d.trackLink(&session.Inbound{Tag: "a", User: &protocol.MemoryUser{Email: email}, Source: net.TCPDestination(net.LocalHostIP, 1234)})
 		if err != nil {
@@ -161,19 +180,19 @@ func TestRegistrationCancellationIsolation(t *testing.T) {
 		return l
 	}
 	old := bind(format.RegistrationEmail("a|one", 1))
-	if old.bucket == nil || old.storage == nil {
+	if old.Bucket == nil || old.Storage == nil {
 		t.Fatal("lost limiter or storage")
 	}
 	other := bind(format.RegistrationEmail("a|two", 2))
 	completed := make(chan struct{})
-	_, release := old.bind(t.Context(), func() { close(completed) })
+	_, release := bindLink(old, t.Context(), func() { close(completed) })
 	release()
 	interrupted := make(chan struct{})
-	ctx, release := old.bind(t.Context(), func() { close(interrupted) })
+	ctx, release := bindLink(old, t.Context(), func() { close(interrupted) })
 	defer release()
-	d.RegisterUser(format.RegistrationEmail("a|one", 3))
+	registerTestUser(t, d.Node("a"), panel.UserInfo{Id: 7, Uuid: "one", SpeedLimit: 1}, 3)
 	awaitSignal(t, interrupted)
-	if ctx.Err() != context.Canceled || other.registration.Err() != nil {
+	if ctx.Err() != context.Canceled || other.Registration.Err() != nil {
 		t.Fatal("incorrect cancellation scope")
 	}
 	select {
@@ -182,13 +201,13 @@ func TestRegistrationCancellationIsolation(t *testing.T) {
 	default:
 	}
 	fresh := bind(format.RegistrationEmail("a|one", 3))
-	if fresh.registration.Err() != nil {
+	if fresh.Registration.Err() != nil {
 		t.Fatal("new user inherited cancellation")
 	}
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if fresh.registration.Err() == nil || other.registration.Err() == nil {
+	if fresh.Registration.Err() == nil || other.Registration.Err() == nil {
 		t.Fatal("dispatcher retained active users")
 	}
 }
@@ -213,9 +232,34 @@ func TestDispatchLinkLeavesUnrelatedConnectionOpen(t *testing.T) {
 		}
 	}()
 	awaitSignal(t, started)
-	d.UnregisterUser("a|one")
+	d.Node("a").UnregisterUser("a|one")
 	awaitSignal(t, done)
 	if err := a.SetDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatalf("closed unrelated connection: %v", err)
+	}
+}
+
+func TestNodeRemovedBetweenAdmissionAndBind(t *testing.T) {
+	d := testLinks(t, nil)
+	in := &session.Inbound{Tag: "a", Source: net.TCPDestination(net.LocalHostIP, 443), User: &protocol.MemoryUser{Email: format.RegistrationEmail("a|one", 1)}}
+	old, err := d.trackLink(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.RemoveNode("a")
+	if _, err := d.trackLink(in); err == nil || d.Node("a") != nil {
+		t.Fatal("old session recreated removed node")
+	}
+	node := d.EnsureNode("a", "test", 1)
+	registerTestUser(t, node, panel.UserInfo{Id: 7, Uuid: "one"}, 3)
+	interrupted := make(chan struct{})
+	ctx, release := bindLink(old, t.Context(), func() { close(interrupted) })
+	defer release()
+	if ctx.Err() != context.Canceled {
+		t.Fatal("late bind missed cancellation")
+	}
+	awaitSignal(t, interrupted)
+	if _, err := d.trackLink(in); err == nil || node.Traffic.Len() != 0 {
+		t.Fatal("old generation acquired new node's counter")
 	}
 }

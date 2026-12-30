@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	panel "github.com/wyx2685/v2node/api/v2board"
+	"github.com/wyx2685/v2node/limiter"
 	xrayCore "github.com/xtls/xray-core/core"
 )
 
@@ -69,7 +70,18 @@ func (v *V2Core) addShadowTLSNode(tag string, info *panel.NodeInfo) error {
 	return nil
 }
 
+func (v *V2Core) InitLimiter(tag, nodeType string, capacity int, alive map[int]int) *limiter.Limiter {
+	node := v.dispatcher.EnsureNode(tag, nodeType, capacity)
+	node.UpdateAliveList(alive)
+	return node
+}
+
 func (v *V2Core) DelNode(tag string) error {
+	if v.dispatcher != nil {
+		v.userMu.Lock()
+		v.dispatcher.RemoveNode(tag)
+		v.userMu.Unlock()
+	}
 	var closeErr error
 	if runtime := v.popShadowTLSRuntime(tag); runtime != nil {
 		closeErr = runtime.Close()

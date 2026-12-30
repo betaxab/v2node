@@ -58,7 +58,7 @@ func (c *TrafficCounter) Retire(email string, uid int) {
 }
 
 // Drain 在用户映射读锁内调用。按节点串行采集，避免多个采集者拆分同一笔达标流量。
-func (c *TrafficCounter) Drain(users map[string]int, threshold int64, collect func(uid int, up, down int64)) {
+func (c *TrafficCounter) Drain(lookupUID func(string) int, threshold int64, collect func(uid int, up, down int64)) {
 	c.collectLock.Lock()
 	defer c.collectLock.Unlock()
 	c.Counters.Range(func(key, value any) bool {
@@ -66,7 +66,7 @@ func (c *TrafficCounter) Drain(users map[string]int, threshold int64, collect fu
 		if up == 0 && down == 0 {
 			return true
 		}
-		if uid := users[key.(string)]; uid != 0 {
+		if uid := lookupUID(key.(string)); uid != 0 {
 			collect(uid, up, down)
 		} else {
 			// 已注销用户的尾量由 retired 结算。这里仅清理无归属的活动计数器。

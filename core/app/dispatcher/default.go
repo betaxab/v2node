@@ -11,6 +11,7 @@ import (
 	"github.com/wyx2685/v2node/common/counter"
 	"github.com/wyx2685/v2node/common/format"
 	"github.com/wyx2685/v2node/common/rate"
+	"github.com/wyx2685/v2node/limiter"
 
 	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/common"
@@ -100,13 +101,12 @@ func (r *cachedReader) Interrupt() {
 
 // DefaultDispatcher is a default implementation of Dispatcher.
 type DefaultDispatcher struct {
-	ohm          outbound.Manager
-	router       routing.Router
-	policy       policy.Manager
-	stats        stats.Manager
-	fdns         dns.FakeDNSEngine
-	Counter      sync.Map
-	linkManagers sync.Map // map[string]*LinkManager
+	ohm    outbound.Manager
+	router routing.Router
+	policy policy.Manager
+	stats  stats.Manager
+	fdns   dns.FakeDNSEngine
+	nodes  sync.Map // tag -> *limiter.Limiter
 }
 
 func init() {
@@ -145,25 +145,16 @@ func (*DefaultDispatcher) Start() error {
 
 // Close implements common.Closable.
 func (d *DefaultDispatcher) Close() error {
-	d.linkManagers.Range(func(key, value any) bool {
-		if d.linkManagers.CompareAndDelete(key, value) {
-			value.(*LinkManager).CloseAll()
+	d.nodes.Range(func(key, value any) bool {
+		if d.nodes.CompareAndDelete(key, value) {
+			value.(*limiter.Limiter).Close()
 		}
 		return true
 	})
 	return nil
 }
 
-// 两个调度入口必须持有同一个节点计数器，避免并发首连覆盖正在使用的实例。
-func (d *DefaultDispatcher) trafficCounter(tag string) *counter.TrafficCounter {
-	value, ok := d.Counter.Load(tag)
-	if !ok {
-		value, _ = d.Counter.LoadOrStore(tag, counter.NewTrafficCounter())
-	}
-	return value.(*counter.TrafficCounter)
-}
-
-func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *transport.Link, *userLink, error) {
+func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *transport.Link, *limiter.Admission, error) {
 	opt := pipe.OptionsFromContext(ctx)
 	uplinkReader, uplinkWriter := pipe.New(opt...)
 	downlinkReader, downlinkWriter := pipe.New(opt...)
@@ -178,7 +169,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 		Writer: downlinkWriter,
 	}
 
-	var binding *userLink
+	var binding *limiter.Admission
 	if sessionInbound := session.InboundFromContext(ctx); sessionInbound != nil && sessionInbound.User != nil && sessionInbound.User.Email != "" {
 		var err error
 		binding, err = d.trackLink(sessionInbound)
@@ -190,11 +181,11 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 			common.Interrupt(inboundLink.Reader)
 			return nil, nil, nil, err
 		}
-		ts, w := binding.storage, binding.bucket
+		ts, w := binding.Storage, binding.Bucket
 		if w != nil {
 			sessionInbound.CanSpliceCopy = 3
-			inboundLink.Writer = rate.NewRateLimitWriter(binding.registration, inboundLink.Writer, w)
-			outboundLink.Writer = rate.NewRateLimitWriter(binding.registration, outboundLink.Writer, w)
+			inboundLink.Writer = rate.NewRateLimitWriter(binding.Registration, inboundLink.Writer, w)
+			outboundLink.Writer = rate.NewRateLimitWriter(binding.Registration, outboundLink.Writer, w)
 		}
 		upcounter := &counter.XrayTrafficCounter{V: &ts.UpCounter}
 		downcounter := &counter.XrayTrafficCounter{V: &ts.DownCounter}
@@ -270,7 +261,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 	}
 	// 嗅探期间会替换 outbound.Reader，提前保存原始管道的两端。
 	up, down := outbound.Reader, inbound.Reader
-	ctx, release := binding.bind(ctx, func() {
+	ctx, release := bindLink(binding, ctx, func() {
 		common.Interrupt(up)
 		common.Interrupt(down)
 	})
@@ -337,12 +328,12 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			return err
 		}
 		var release func()
-		ctx, release = binding.bind(ctx, streamInterrupt(sessionInbound, outbound.Reader, outbound.Writer))
+		ctx, release = bindLink(binding, ctx, streamInterrupt(sessionInbound, outbound.Reader, outbound.Writer))
 		defer release()
-		ts, w := binding.storage, binding.bucket
+		ts, w := binding.Storage, binding.Bucket
 		if w != nil {
 			sessionInbound.CanSpliceCopy = 3
-			outbound.Writer = rate.NewRateLimitWriter(binding.registration, outbound.Writer, w)
+			outbound.Writer = rate.NewRateLimitWriter(binding.Registration, outbound.Writer, w)
 		}
 		downcounter := &counter.XrayTrafficCounter{V: &ts.DownCounter}
 		outbound.Reader = &CounterReader{
