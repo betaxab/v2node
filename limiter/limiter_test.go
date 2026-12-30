@@ -1,12 +1,16 @@
 package limiter
 
 import (
+	"bytes"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	panel "github.com/wyx2685/v2node/api/v2board"
 	"github.com/wyx2685/v2node/common/format"
+	"github.com/wyx2685/v2node/common/rate"
+	"github.com/xtls/xray-core/common/buf"
 )
 
 func registerUser(t testing.TB, l *Limiter, user panel.UserInfo, generation uint64) string {
@@ -139,7 +143,7 @@ func TestLazyRegistration(t *testing.T) {
 		t.Fatal("device limit bypassed")
 	}
 	u := l.users[key]
-	if u.ctx != nil || u.cancel != nil || u.bucket != nil || l.Traffic.Len() != 0 {
+	if u.ctx != nil || u.cancel != nil || u.bucket != nil || u.dynamic.timer != nil || l.Traffic.Len() != 0 {
 		t.Fatal("rejected connection allocated per-user resources")
 	}
 	if devices, _ := l.GetOnlineDevice(); len(*devices) != 0 {
@@ -221,5 +225,88 @@ func TestFirstAdmissionRacesRemoval(t *testing.T) {
 			t.Fatalf("late upload = %d, want %d", got, want)
 		}
 		l.UnregisterUser(key)
+	}
+}
+
+func TestDynamicLimitExpiresDuringWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := New("tuic", 1)
+		defer l.Close()
+		user := panel.UserInfo{Id: 1, Uuid: "one"}
+		email := registerUser(t, l, user, 1)
+		if err := l.UpdateDynamicSpeedLimit("a", "one", 1, time.Now().Add(3*time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		link, err := l.Admit(email, "192.0.2.1", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		link.Bucket.Get().Take(125000)
+		var dst bytes.Buffer
+		w := rate.NewRateLimitWriter(link.Registration, buf.NewWriter(&dst), link.Bucket)
+		start := time.Now()
+		done := make(chan error, 1)
+		go func() { done <- w.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes(make([]byte, 1250))}) }()
+		synctest.Wait()
+		time.Sleep(time.Millisecond)
+		if err := l.UpdateDynamicSpeedLimit("a", "one", 1, start.Add(5*time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		user.SpeedLimit = 2
+		l.UpdateLimits("a", []panel.UserInfo{user})
+		if err := <-done; err != nil || time.Since(start) != 5*time.Millisecond || dst.Len() != 1250 {
+			t.Fatalf("write delay=%v bytes=%d err=%v", time.Since(start), dst.Len(), err)
+		}
+		if got := link.Bucket.Get(); got == nil || got.Capacity() != 250000 || got.Available() != 248750 {
+			t.Fatal("expiry did not restore the latest plan and charge the waiting write once")
+		}
+		user.SpeedLimit = 0
+		l.UpdateLimits("a", []panel.UserInfo{user})
+		if err := l.UpdateDynamicSpeedLimit("a", "one", 1, time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if link.Bucket.Get() != nil || link.Registration.Err() != nil {
+			t.Fatal("expired dynamic limit did not restore unlimited service")
+		}
+	})
+}
+
+func TestStaleDynamicLimitExpiry(t *testing.T) {
+	l := New("tuic", 1)
+	defer l.Close()
+	user := panel.UserInfo{Id: 1, Uuid: "one", SpeedLimit: 10}
+	key := format.UserTag("a", user.Uuid)
+	admit := func(generation uint64) *Admission {
+		t.Helper()
+		link, err := l.Admit(registerUser(t, l, user, generation), "192.0.2.1", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return link
+	}
+	set := func(mbps int) *dynamicLimit {
+		t.Helper()
+		if err := l.UpdateDynamicSpeedLimit("a", "one", mbps, time.Now().Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		return l.users[key].dynamic
+	}
+	old := admit(1)
+	u := l.users[key]
+	first := set(1)
+	second := set(2)
+	// 模拟旧定时器的回调已经开始，但在获取锁之前发生续期或重加。
+	l.expireLimit(u, first)
+	if old.Bucket.Get().Capacity() != 250000 {
+		t.Fatal("stale expiry removed renewed limit")
+	}
+	l.UnregisterUser(key)
+	fresh := admit(2)
+	set(3)
+	l.expireLimit(u, second)
+	if old.Registration.Err() == nil || fresh.Registration.Err() != nil || fresh.Bucket.Get().Capacity() != 375000 {
+		t.Fatal("old expiry affected new registration")
 	}
 }

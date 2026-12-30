@@ -6,9 +6,14 @@ import (
 	"io"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	panel "github.com/wyx2685/v2node/api/v2board"
 	"github.com/wyx2685/v2node/common/format"
+	"github.com/wyx2685/v2node/common/rate"
+	xdispatcher "github.com/xtls/xray-core/app/dispatcher"
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
@@ -119,4 +124,103 @@ func TestBothDispatchPaths(t *testing.T) {
 	if online, _ := limit.GetOnlineDevice(); len(*online) != 0 {
 		t.Fatal("stale connection consumed device quota")
 	}
+}
+
+func TestUnlimitedLinksKeepSplice(t *testing.T) {
+	d := testLinks(t, nil)
+	node := d.Node("a")
+	dest := net.TCPDestination(net.LocalHostIP, 443)
+	in := &session.Inbound{Tag: "a", User: &protocol.MemoryUser{Email: format.RegistrationEmail("a|two", 2)}, Source: dest}
+	ctx := session.ContextWithInbound(t.Context(), in)
+	check := func(w buf.Writer, splice int) {
+		t.Helper()
+		if in.CanSpliceCopy != splice {
+			t.Fatalf("splice changed from %d to %d", splice, in.CanSpliceCopy)
+		}
+		if _, ok := w.(*xdispatcher.SizeStatWriter).Writer.(*rate.Writer); ok {
+			t.Fatal("unlimited connection has a rate writer")
+		}
+	}
+	// 覆盖首次不限速，以及曾经限速但当前已解除的用户。
+	for _, splice := range []int{2, 1} {
+		in.CanSpliceCopy = splice
+		up, down, binding, err := d.getLink(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer common.Interrupt(up.Reader)
+		defer common.Interrupt(down.Reader)
+		if binding.Bucket != nil {
+			t.Fatal("unlimited admission returned a bucket")
+		}
+		check(up.Writer, splice)
+		check(down.Writer, splice)
+		d.ohm = linkOutbounds{handle: func(_ context.Context, link *transport.Link) {
+			node.UpdateLimits("a", []panel.UserInfo{{Id: 8, Uuid: "two", SpeedLimit: 1}})
+			check(link.Writer, splice)
+			check(up.Writer, splice)
+			check(down.Writer, splice)
+		}}
+		link := &transport.Link{Reader: buf.NewReader(bytes.NewReader(nil)), Writer: buf.NewWriter(io.Discard)}
+		if err := d.DispatchLink(ctx, dest, link); err != nil {
+			t.Fatal(err)
+		}
+		if binding.Registration.Err() != nil {
+			t.Fatal("enabling a limit interrupted the original connection")
+		}
+		fresh, err := d.trackLink(in)
+		if err != nil || fresh.Bucket == nil || fresh.Bucket.Get().Capacity() != 125000 {
+			t.Fatal("new connection missed updated limit")
+		}
+		node.UpdateLimits("a", []panel.UserInfo{{Id: 8, Uuid: "two"}})
+		if fresh.Bucket.Get() != nil {
+			t.Fatal("existing rate writer retained a disabled limit")
+		}
+	}
+}
+
+func TestChangeLimitOnEstablishedLinks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := testLinks(t, nil)
+		node := d.Node("a")
+		dest := net.TCPDestination(net.LocalHostIP, 443)
+		in := &session.Inbound{Tag: "a", User: &protocol.MemoryUser{Email: format.RegistrationEmail("a|one", 1)}, Source: dest, CanSpliceCopy: 2}
+		ctx := session.ContextWithInbound(t.Context(), in)
+		up, down, binding, err := d.getLink(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer common.Interrupt(up.Reader)
+		defer common.Interrupt(down.Reader)
+		if in.CanSpliceCopy != 3 {
+			t.Fatal("getLink allowed splice on a limited connection")
+		}
+		in.CanSpliceCopy = 2
+		d.ohm = linkOutbounds{handle: func(_ context.Context, link *transport.Link) {
+			node.UpdateLimits("a", []panel.UserInfo{{Id: 7, Uuid: "one", SpeedLimit: 2}})
+			if binding.Bucket == nil || binding.Bucket.Get().Capacity() != 250000 || in.CanSpliceCopy != 3 {
+				t.Fatal("existing connection missed new rate")
+			}
+			binding.Bucket.Get().Take(250000)
+			start := time.Now()
+			mb, err := link.Reader.ReadMultiBuffer()
+			if err != nil || mb.Len() != 1250 || time.Since(start) != 0 {
+				t.Fatal("DispatchLink upload was limited")
+			}
+			buf.ReleaseMulti(mb)
+			for _, w := range []buf.Writer{up.Writer, down.Writer, link.Writer} {
+				start = time.Now()
+				if err := w.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes(make([]byte, 1250))}); err != nil || time.Since(start) != 5*time.Millisecond {
+					t.Fatalf("write delay=%v err=%v", time.Since(start), err)
+				}
+			}
+		}}
+		link := &transport.Link{Reader: buf.NewReader(bytes.NewReader(make([]byte, 1250))), Writer: buf.NewWriter(io.Discard)}
+		if err := d.DispatchLink(ctx, dest, link); err != nil {
+			t.Fatal(err)
+		}
+		if node.Traffic.GetUpCount("a|one") != 2500 || node.Traffic.GetDownCount("a|one") != 2500 {
+			t.Fatal("incorrect accounting after changing limits")
+		}
+	})
 }

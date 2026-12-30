@@ -26,16 +26,21 @@ type Limiter struct {
 }
 
 type userState struct {
-	mu                sync.Mutex
-	email             string
-	uid               int
-	ctx               context.Context
-	cancel            context.CancelFunc
-	bucket            *rate.DynamicBucket
-	speedLimit        int
-	deviceLimit       int
-	dynamicSpeedLimit int
-	expireTime        int64
+	mu          sync.Mutex
+	email       string
+	uid         int
+	ctx         context.Context
+	cancel      context.CancelFunc
+	bucket      *rate.DynamicBucket
+	speedLimit  int
+	deviceLimit int
+	dynamic     *dynamicLimit
+}
+
+type dynamicLimit struct {
+	mbps   int
+	expire time.Time
+	timer  *time.Timer
 }
 
 // Admission 只持有本次准入的资源，用户重加后旧流仍引用原来的计数器和取消信号。
@@ -81,6 +86,7 @@ func (l *Limiter) removeLocked(key string) context.CancelFunc {
 		return nil
 	}
 	delete(l.users, key)
+	u.clearDynamic()
 	l.online.Delete(key)
 	delete(l.aliveList, u.uid)
 	l.Traffic.Retire(key, u.uid)
@@ -102,6 +108,7 @@ func (l *Limiter) Close() {
 	l.users = nil
 	l.mu.Unlock()
 	for _, u := range users {
+		u.clearDynamic()
 		if u.cancel != nil {
 			u.cancel()
 		}
@@ -119,23 +126,55 @@ func (l *Limiter) DrainTraffic(threshold int64, collect func(int, int64, int64))
 	}, threshold, collect)
 }
 
-// 每个用户只持有一个限速器。更新内部令牌桶时，已有连接仍引用同一个对象。
-func (u *userState) speedBucket(nodeLimit int) *rate.DynamicBucket {
-	if u.expireTime != 0 && u.expireTime < time.Now().Unix() {
-		u.dynamicSpeedLimit = 0
-		u.expireTime = 0
+func (u *userState) clearDynamic() {
+	if d := u.dynamic; d != nil && d.timer != nil {
+		d.timer.Stop()
 	}
-	mbps := determineSpeedLimit(nodeLimit, determineSpeedLimit(u.speedLimit, u.dynamicSpeedLimit))
-	limit := int64(mbps) * 1000000 / 8
-	if u.bucket != nil {
-		u.bucket.Update(limit)
-	} else if limit > 0 {
-		u.bucket = rate.NewDynamicBucket(limit)
+	u.dynamic = nil
+}
+
+// 调用方持节点读锁和用户锁。只为已准入且设置了临时限速的用户安排到期回调。
+func (l *Limiter) refreshBucket(u *userState) *rate.DynamicBucket {
+	mbps := determineSpeedLimit(l.SpeedLimit, u.speedLimit)
+	if d := u.dynamic; d != nil {
+		if remaining := time.Until(d.expire); remaining <= 0 {
+			u.clearDynamic()
+		} else {
+			mbps = determineSpeedLimit(mbps, d.mbps)
+			if d.timer == nil {
+				d.timer = time.AfterFunc(remaining, func() { l.expireLimit(u, d) })
+			}
+		}
 	}
-	if limit <= 0 {
+	// 旧流保留共享引用以响应调速。新流不限速时不挂写入器，保留 Xray 的 splice 判断。
+	if mbps <= 0 {
+		if u.bucket != nil {
+			u.bucket.Update(0)
+		}
 		return nil
 	}
+	limit := int64(mbps) * 1_000_000 / 8
+	if u.bucket == nil {
+		u.bucket = rate.NewDynamicBucket(limit)
+	} else {
+		u.bucket.Update(limit)
+	}
 	return u.bucket
+}
+
+func (l *Limiter) expireLimit(u *userState, d *dynamicLimit) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	// Stop 不能撤回已开始执行的回调。旧代次或续期前的回调不能清除新配置。
+	if l.users[format.UserTagFromEmail(u.email)] != u {
+		return
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.dynamic == d {
+		u.dynamic = nil
+		l.refreshBucket(u)
+	}
 }
 
 func (l *Limiter) UpdateAliveList(alive map[int]int) {
@@ -153,7 +192,7 @@ func (l *Limiter) UpdateLimits(tag string, modified []panel.UserInfo) {
 			u.speedLimit = info.SpeedLimit
 			u.deviceLimit = info.DeviceLimit
 			if u.bucket != nil {
-				u.speedBucket(l.SpeedLimit)
+				l.refreshBucket(u)
 			}
 			u.mu.Unlock()
 		}
@@ -170,10 +209,12 @@ func (l *Limiter) UpdateDynamicSpeedLimit(tag, uuid string, limit int, expire ti
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.dynamicSpeedLimit = limit
-	u.expireTime = expire.Unix()
+	u.clearDynamic()
+	if limit > 0 && expire.After(time.Now()) {
+		u.dynamic = &dynamicLimit{mbps: limit, expire: expire}
+	}
 	if u.bucket != nil {
-		u.speedBucket(l.SpeedLimit)
+		l.refreshBucket(u)
 	}
 	return nil
 }
@@ -196,7 +237,7 @@ func (l *Limiter) Admit(email, ip string, tcp bool) (*Admission, error) {
 	if u.ctx == nil {
 		u.ctx, u.cancel = context.WithCancel(context.Background())
 	}
-	return &Admission{Registration: u.ctx, Storage: l.Traffic.GetCounter(key), Bucket: u.speedBucket(l.SpeedLimit)}, nil
+	return &Admission{Registration: u.ctx, Storage: l.Traffic.GetCounter(key), Bucket: l.refreshBucket(u)}, nil
 }
 
 // 调用方持节点读锁和用户锁。只记录通过准入的 IP，保留上一轮在线设备的判断规则。
