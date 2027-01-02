@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/sagernet/sing-shadowtls"
+	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
@@ -35,6 +36,11 @@ type shadowTLSRelayConn struct {
 }
 
 func (c shadowTLSRelayConn) CloseWrite() error {
+	// ShadowTLS v2/v3 expose the underlying TCP connection via Upstream,
+	// but N.CloseWrite stops at their non-replaceable protocol writers.
+	if w, ok := common.Cast[N.WriteCloser](c.Conn); ok {
+		return w.CloseWrite()
+	}
 	return N.CloseWrite(c.Conn)
 }
 

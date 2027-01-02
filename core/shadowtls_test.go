@@ -301,7 +301,13 @@ func TestShadowTLSBackendHandlerPreservesHalfCloseDuringLargeBidirectionalTransf
 	}
 }
 
-func TestShadowTLSV3SustainsLargeDownloadThroughAuthenticatedService(t *testing.T) {
+func TestShadowTLSAuthenticatedDownloadAndBackendHalfClose(t *testing.T) {
+	t.Run("v2", func(t *testing.T) { testShadowTLSDownloadAndHalfClose(t, 2) })
+	t.Run("v3", func(t *testing.T) { testShadowTLSDownloadAndHalfClose(t, 3) })
+}
+
+func testShadowTLSDownloadAndHalfClose(t *testing.T, version int) {
+	t.Helper()
 	const (
 		password    = "sentinel-shadowtls-password"
 		payloadSize = 4 << 20
@@ -326,21 +332,9 @@ func TestShadowTLSV3SustainsLargeDownloadThroughAuthenticatedService(t *testing.
 	}
 	backendAddr := backendListener.Addr().(*net.TCPAddr)
 
-	service, err := shadowtls.NewService(shadowtls.ServiceConfig{
-		Version: 3,
-		Users: []shadowtls.User{{
-			Name:     shadowTLSV3UserName,
-			Password: password,
-		}},
-		Handshake: shadowtls.HandshakeConfig{
-			Server: M.SocksaddrFromNet(handshakeServer.Listener.Addr()),
-			Dialer: N.SystemDialer,
-		},
-		Handler: newShadowTLSBackendHandler(
-			M.ParseSocksaddrHostPort(backendAddr.IP.String(), uint16(backendAddr.Port)),
-		),
-		Logger: logger.NOP(),
-	})
+	node := shadowTLSNodeInfo(version, password)
+	node.Common.TlsSettings.ShadowTLS = "example.com:" + handshakeServer.Listener.Addr().String()
+	service, err := newShadowTLSService(node, M.SocksaddrFromNet(backendAddr))
 	if err != nil {
 		t.Fatalf("create shadowtls service: %v", err)
 	}
@@ -372,7 +366,7 @@ func TestShadowTLSV3SustainsLargeDownloadThroughAuthenticatedService(t *testing.
 	}()
 
 	client, err := shadowtls.NewClient(shadowtls.ClientConfig{
-		Version:  3,
+		Version:  version,
 		Password: password,
 		Server:   M.SocksaddrFromNet(shadowListener.Addr()),
 		Dialer:   N.SystemDialer,
@@ -417,7 +411,7 @@ func TestShadowTLSV3SustainsLargeDownloadThroughAuthenticatedService(t *testing.
 		t.Fatalf("backend request = %q, want %q", gotRequest, request)
 	}
 
-	payloadPattern := []byte("shadowtls-v3-download-0123456789")
+	payloadPattern := []byte("shadowtls-download-0123456789")
 	payload := bytes.Repeat(payloadPattern, payloadSize/len(payloadPattern)+1)[:payloadSize]
 	writeResult := make(chan error, 1)
 	go func() {
@@ -428,13 +422,36 @@ func TestShadowTLSV3SustainsLargeDownloadThroughAuthenticatedService(t *testing.
 	gotPayload := make([]byte, len(payload))
 	readBytes, readErr := io.ReadFull(clientConn, gotPayload)
 	if readErr != nil {
-		t.Fatalf("read shadowtls v3 download failed at %d/%d bytes: %v", readBytes, len(payload), readErr)
+		t.Fatalf("read shadowtls download failed at %d/%d bytes: %v", readBytes, len(payload), readErr)
 	}
 	if writeErr := <-writeResult; writeErr != nil {
-		t.Fatalf("write shadowtls v3 backend response: %v", writeErr)
+		t.Fatalf("write shadowtls backend response: %v", writeErr)
 	}
 	if !bytes.Equal(gotPayload, payload) {
-		t.Fatalf("shadowtls v3 response mismatch: got %d bytes, want %d", len(gotPayload), len(payload))
+		t.Fatalf("shadowtls response mismatch: got %d bytes, want %d", len(gotPayload), len(payload))
+	}
+
+	// The client must receive EOF without having to close its upload first.
+	if err := backendConn.CloseWrite(); err != nil {
+		t.Fatalf("backend CloseWrite: %v", err)
+	}
+	if err := clientConn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := clientConn.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+		t.Fatalf("client read after backend CloseWrite = (%d, %v), want (0, EOF)", n, err)
+	}
+	// The v3 client sends a terminal alert on EOF. With v2 the upload can continue.
+	if version == 2 {
+		if _, err := clientConn.Write(request); err != nil {
+			t.Fatalf("upload after backend CloseWrite: %v", err)
+		}
+		if _, err := io.ReadFull(backendConn, gotRequest); err != nil {
+			t.Fatalf("backend read after CloseWrite: %v", err)
+		}
+		if !bytes.Equal(gotRequest, request) {
+			t.Fatalf("upload after backend CloseWrite = %q, want %q", gotRequest, request)
+		}
 	}
 
 	select {
