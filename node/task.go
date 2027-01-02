@@ -21,10 +21,11 @@ func (c *Controller) startTasks(node *panel.NodeInfo) {
 	}
 	// fetch user list task
 	c.userReportPeriodic = &task.Task{
-		Name:     "reportUserTrafficTask",
-		Interval: node.PushInterval,
-		Execute:  c.reportUserTrafficTask,
-		ReloadCh: c.server.ReloadCh,
+		Name:      "reportUserTrafficTask",
+		StopGrace: 2 * time.Second,
+		Interval:  node.PushInterval,
+		Execute:   c.reportUserTrafficTask,
+		ReloadCh:  c.server.ReloadCh,
 	}
 	log.WithField("tag", c.tag).Info("Start monitor node status")
 	// delay to start nodeInfoMonitor
@@ -73,6 +74,7 @@ func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 		} else {
 			log.Panic("Reload failed")
 		}
+		return nil
 	}
 	log.WithField("tag", c.tag).Debug("Node info no change")
 

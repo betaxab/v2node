@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	_ "net/http/pprof"
@@ -93,7 +94,12 @@ func serverHandle(_ *cobra.Command, _ []string) {
 		log.WithField("err", err).Error("Start core failed")
 		return
 	}
-	defer v2core.Close()
+	// 重载会替换两个实例，退出时关闭最后一次启动的节点和内核。
+	defer func() {
+		if err := shutdown(nodes, v2core); err != nil {
+			log.WithError(err).Error("Shutdown failed")
+		}
+	}()
 	//node
 	err = nodes.Start(c.NodeConfigs, v2core)
 	if err != nil {
@@ -119,12 +125,13 @@ func serverHandle(_ *cobra.Command, _ []string) {
 
 	osSignals := make(chan os.Signal, 1)
 	signal.Notify(osSignals, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(osSignals)
 
 	for {
 		select {
 		case <-osSignals:
 			log.Info("收到退出信号，正在关闭程序...")
-			os.Exit(0)
+			return
 		case <-reloadCh:
 			log.Info("收到重启信号，正在重新加载配置...")
 			if err := reload(config, &nodes, &v2core); err != nil {
@@ -135,6 +142,17 @@ func serverHandle(_ *cobra.Command, _ []string) {
 	}
 }
 
+func shutdown(nodes *node.Node, server *core.V2Core) error {
+	var err error
+	if nodes != nil {
+		err = nodes.Close()
+	}
+	if server != nil {
+		err = errors.Join(err, server.Close())
+	}
+	return err
+}
+
 func reload(config string, nodes **node.Node, v2core **core.V2Core) error {
 	// Preserve old reload channel so new core continues to receive signals
 	var oldReloadCh chan struct{}
@@ -142,11 +160,9 @@ func reload(config string, nodes **node.Node, v2core **core.V2Core) error {
 		oldReloadCh = (*v2core).ReloadCh
 	}
 
-	if err := (*nodes).Close(); err != nil {
-		return err
-	}
-
-	if err := (*v2core).Close(); err != nil {
+	oldNodes, oldCore := *nodes, *v2core
+	*nodes, *v2core = nil, nil
+	if err := shutdown(oldNodes, oldCore); err != nil {
 		return err
 	}
 
@@ -191,7 +207,7 @@ func reload(config string, nodes **node.Node, v2core **core.V2Core) error {
 	}
 
 	if err := newNodes.Start(newConf.NodeConfigs, newCore); err != nil {
-		return err
+		return errors.Join(err, shutdown(newNodes, newCore))
 	}
 
 	*nodes = newNodes

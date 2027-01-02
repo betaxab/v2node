@@ -10,13 +10,15 @@ import (
 )
 
 type Task struct {
-	Name     string
-	Interval time.Duration
-	Execute  func(context.Context) error
-	Access   sync.RWMutex
-	Running  bool
-	ReloadCh chan struct{}
-	Stop     chan struct{}
+	Name      string
+	Interval  time.Duration
+	Execute   func(context.Context) error
+	Access    sync.RWMutex
+	Running   bool
+	ReloadCh  chan struct{}
+	Stop      chan struct{}
+	StopGrace time.Duration
+	done      chan struct{}
 }
 
 func (t *Task) Start(first bool) error {
@@ -26,13 +28,15 @@ func (t *Task) Start(first bool) error {
 		return nil
 	}
 	t.Running = true
-	t.Stop = make(chan struct{})
+	stop, done := make(chan struct{}), make(chan struct{})
+	t.Stop, t.done = stop, done
 	t.Access.Unlock()
 	go func() {
+		defer close(done)
 		timer := time.NewTimer(t.Interval)
 		defer timer.Stop()
 		if first {
-			if err := t.ExecuteWithTimeout(); err != nil {
+			if err := t.executeWithTimeout(stop); err != nil {
 				return
 			}
 		}
@@ -42,11 +46,11 @@ func (t *Task) Start(first bool) error {
 			select {
 			case <-timer.C:
 				// continue
-			case <-t.Stop:
+			case <-stop:
 				return
 			}
 
-			if err := t.ExecuteWithTimeout(); err != nil {
+			if err := t.executeWithTimeout(stop); err != nil {
 				log.Errorf("Task %s execution error: %v", t.Name, err)
 				return
 			}
@@ -57,6 +61,15 @@ func (t *Task) Start(first bool) error {
 }
 
 func (t *Task) ExecuteWithTimeout() error {
+	return t.executeWithTimeout(nil)
+}
+
+func (t *Task) executeWithTimeout(stop <-chan struct{}) error {
+	select {
+	case <-stop:
+		return nil
+	default:
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), min(5*t.Interval, 5*time.Minute))
 	defer cancel()
 	done := make(chan error, 1)
@@ -66,6 +79,19 @@ func (t *Task) ExecuteWithTimeout() error {
 	}()
 
 	select {
+	case <-stop:
+		// 给已经发出的流量请求留出确认时间。主动关闭不触发重载。
+		if t.StopGrace > 0 {
+			select {
+			case <-done:
+				return nil
+			case <-time.After(t.StopGrace):
+			case <-ctx.Done():
+			}
+		}
+		cancel()
+		<-done
+		return nil
 	case <-ctx.Done():
 		log.Errorf("Task %s execution timed out, reloading", t.Name)
 		if t.ReloadCh != nil {
@@ -75,6 +101,10 @@ func (t *Task) ExecuteWithTimeout() error {
 			}
 		} else {
 			log.Panic("Reload failed")
+		}
+		// 定时任务结束后才能释放旧内核。独立调用仍按超时返回。
+		if stop != nil {
+			<-done
 		}
 		return nil
 	case err := <-done:
@@ -97,4 +127,14 @@ func (t *Task) safeStop() {
 func (t *Task) Close() {
 	t.safeStop()
 	log.Warningf("Task %s stopped", t.Name)
+}
+
+// Wait 在 Close 后调用，仅用于会响应上下文取消的任务。
+func (t *Task) Wait() {
+	t.Access.RLock()
+	done := t.done
+	t.Access.RUnlock()
+	if done != nil {
+		<-done
+	}
 }

@@ -265,7 +265,14 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 		common.Interrupt(up)
 		common.Interrupt(down)
 	})
+	var finish func()
+	if binding != nil {
+		finish = binding.Finish
+	}
 	go func() {
+		if finish != nil {
+			defer finish()
+		}
 		defer release()
 		if sniffingRequest.Enabled {
 			cReader := &cachedReader{
@@ -328,6 +335,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			return err
 		}
 		var release func()
+		defer binding.Finish()
 		ctx, release = bindLink(binding, ctx, streamInterrupt(sessionInbound, outbound.Reader, outbound.Writer))
 		defer release()
 		ts, w := binding.Storage, binding.Bucket

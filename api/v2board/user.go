@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptrace"
 	"strings"
+	"sync/atomic"
 
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 
+	log "github.com/sirupsen/logrus"
 	"github.com/vmihailenco/msgpack/v5"
 )
 
@@ -42,7 +46,7 @@ func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
 		SetDoNotParseResponse(true).
 		Get(path)
 	if err != nil {
-		return nil, err
+		return nil, requestError(err)
 	}
 	if r == nil || r.RawResponse == nil {
 		return nil, fmt.Errorf("received nil response or raw response")
@@ -102,8 +106,9 @@ func (c *Client) GetUserAlive(ctx context.Context) (map[int]int, error) {
 		Get(path)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, err
+			return nil, requestError(err)
 		}
+		log.WithError(requestError(err)).WithField("node_id", c.NodeId).Warn("Get user alive list failed")
 		c.AliveMap.Alive = make(map[int]int)
 		return c.AliveMap.Alive, nil
 	}
@@ -126,20 +131,44 @@ type UserTraffic struct {
 	Download int64
 }
 
-// ReportUserTraffic reports the user traffic
+// ErrTrafficUnsent 仅表示能确认本次请求未发出，其他错误不能安全补报。
+var ErrTrafficUnsent = errors.New("traffic request not sent")
+
 func (c *Client) ReportUserTraffic(ctx context.Context, userTraffic []UserTraffic) error {
-	data := make(map[int][]int64, len(userTraffic))
-	for i := range userTraffic {
-		data[userTraffic[i].UID] = []int64{userTraffic[i].Upload, userTraffic[i].Download}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", ErrTrafficUnsent, err)
 	}
+	data := make(map[int][2]int64, len(userTraffic))
+	for _, row := range userTraffic {
+		data[row.UID] = [2]int64{row.Upload, row.Download}
+	}
+	// 标准 Transport 在写请求前通知 GotConn。获得连接后即使只收到 EOF，
+	// 也无法排除面板已接收流量。没有追踪保证的自定义传输同样保守处理。
+	var connected atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+	})
 	const path = "/api/v1/server/UniProxy/push"
-	_, err := c.client.R().
+	r, err := c.traffic.R().
 		SetContext(ctx).
 		SetBody(data).
-		ForceContentType("application/json").
+		SetResponseBodyLimit(4096).
 		Post(path)
 	if err != nil {
-		return err
+		_, standard := c.traffic.GetClient().Transport.(*http.Transport)
+		if standard && !connected.Load() && (r == nil || r.RawResponse == nil) {
+			return fmt.Errorf("%w: %w", ErrTrafficUnsent, requestError(err))
+		}
+		return requestError(err)
+	}
+	if r.StatusCode() != http.StatusOK {
+		return fmt.Errorf("traffic push returned HTTP %d", r.StatusCode())
+	}
+	var ack struct {
+		Data bool `json:"data"`
+	}
+	if json.Unmarshal(r.Body(), &ack) != nil || !ack.Data {
+		return errors.New("traffic push missing data=true confirmation")
 	}
 	return nil
 }
@@ -152,9 +181,5 @@ func (c *Client) ReportNodeOnlineUsers(ctx context.Context, data *map[int][]stri
 		ForceContentType("application/json").
 		Post(path)
 
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return requestError(err)
 }

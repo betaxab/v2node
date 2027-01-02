@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 	panel "github.com/wyx2685/v2node/api/v2board"
@@ -22,6 +24,8 @@ type Controller struct {
 	aliveMap                map[int]int
 	conf                    *conf.NodeConfig
 	info                    *panel.NodeInfo
+	reportMu                sync.Mutex
+	pendingTraffic          []panel.UserTraffic
 	nodeInfoMonitorPeriodic *task.Task
 	userReportPeriodic      *task.Task
 	renewCertPeriodic       *task.Task
@@ -91,8 +95,14 @@ func (c *Controller) Start(x *core.V2Core) error {
 	return nil
 }
 
-// Close implement the Close() function of the service interface
+// 先停止后台任务，再移除入站并结算。面板失败不能阻止内核关闭或重载。
 func (c *Controller) Close() error {
+	if c.limiter == nil {
+		return nil
+	}
+	// 从停止任务前开始计时，在途上报和最终结算共用同一个截止时间。
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	if c.nodeInfoMonitorPeriodic != nil {
 		c.nodeInfoMonitorPeriodic.Close()
 	}
@@ -102,9 +112,16 @@ func (c *Controller) Close() error {
 	if c.renewCertPeriodic != nil {
 		c.renewCertPeriodic.Close()
 	}
+	if c.nodeInfoMonitorPeriodic != nil {
+		c.nodeInfoMonitorPeriodic.Wait()
+	}
+	if c.userReportPeriodic != nil {
+		c.userReportPeriodic.Wait()
+	}
 	err := c.server.DelNode(c.tag)
+	c.flushTraffic(ctx)
 	if err != nil {
-		return fmt.Errorf("del node error: %s", err)
+		return fmt.Errorf("del node %s: %w", c.tag, err)
 	}
 	return nil
 }

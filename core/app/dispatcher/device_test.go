@@ -27,6 +27,7 @@ func BenchmarkDeviceFlow(b *testing.B) {
 		}
 		_, release := bindLink(a, context.Background(), func() {})
 		release()
+		a.Finish()
 	}
 }
 
@@ -108,6 +109,13 @@ func checkDispatchDeviceLifetime(t *testing.T, variant dispatcherVariant) {
 					t.Fatalf("slot retained after handler returned: %v", err)
 				}
 				next.Device.Release()
+				next.Finish()
+				d.RemoveNode("a")
+				select {
+				case <-node.Drained():
+				default:
+					t.Fatal("dispatch reference retained after handler returned")
+				}
 			})
 		})
 	}

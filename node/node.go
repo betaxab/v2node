@@ -2,9 +2,10 @@ package node
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sync"
 
-	log "github.com/sirupsen/logrus"
 	panel "github.com/wyx2685/v2node/api/v2board"
 	"github.com/wyx2685/v2node/conf"
 	"github.com/wyx2685/v2node/core"
@@ -49,13 +50,12 @@ func (n *Node) Start(nodes []conf.NodeConfig, core *core.V2Core) error {
 }
 
 func (n *Node) Close() error {
-	var err error
-	for _, c := range n.controllers {
-		if err = c.Close(); err != nil {
-			log.Errorf("close controller failed: %v", err)
-			return err
-		}
+	var wg sync.WaitGroup
+	errs := make([]error, len(n.controllers))
+	for i, c := range n.controllers {
+		wg.Go(func() { errs[i] = c.Close() })
 	}
+	wg.Wait()
 	n.controllers = nil
-	return nil
+	return errors.Join(errs...)
 }

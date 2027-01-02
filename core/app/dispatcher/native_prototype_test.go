@@ -128,6 +128,9 @@ func (p *nativePrototype) Dispatch(ctx context.Context, dest net.Destination) (*
 	ctx, release := bindLink(binding, ctx, func() { common.Interrupt(up); common.Interrupt(down) })
 	out.Reader = &localReader{up.(buf.TimeoutReader), up}
 	go func() {
+		if binding != nil {
+			defer binding.Finish()
+		}
 		defer release()
 		_ = p.route(ctx, dest, out)
 	}()
@@ -147,6 +150,7 @@ func (p *nativePrototype) DispatchLink(ctx context.Context, dest net.Destination
 			return err
 		}
 		var release func()
+		defer a.Finish()
 		ctx, release = bindLink(a, ctx, streamInterrupt(in, link.Reader, link.Writer))
 		defer release()
 		if a.Bucket != nil {

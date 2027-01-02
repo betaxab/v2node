@@ -78,24 +78,7 @@ func (vc *V2Core) GetUserTrafficSlice(tag string, mintraffic int) ([]panel.UserT
 		return nil, nil
 	}
 
-	// HTTP 客户端按 UID 写入映射，同一批中的旧连接和新用户必须先合并。
-	var result []panel.UserTraffic
-	indices := make(map[int]int)
-	collect := func(uid int, up, down int64) {
-		if uid == 0 || (up == 0 && down == 0) {
-			return
-		}
-		i, found := indices[uid]
-		if !found {
-			i = len(result)
-			indices[uid] = i
-			result = append(result, panel.UserTraffic{UID: uid})
-		}
-		result[i].Upload += up
-		result[i].Download += down
-	}
-	node.DrainTraffic(int64(mintraffic)*1000, collect)
-	return result, nil
+	return node.TakeTraffic(mintraffic), nil
 }
 
 func (v *V2Core) AddUsers(p *AddUsersParams) (added int, err error) {

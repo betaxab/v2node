@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	panel "github.com/wyx2685/v2node/api/v2board"
@@ -21,6 +22,9 @@ type Limiter struct {
 	aliveList  map[int]int
 	online     sync.Map // *userState -> struct{}，仅索引需要轮换的用户
 	Traffic    counter.TrafficCounter
+	flows      atomic.Int64 // 每个调度持有一个引用，节点开放准入期间再持有一个。
+	drained    chan struct{}
+	finish     func() // 节点内共享，异步调度只持有此回调，无需长期保留 Admission。
 }
 
 type userState struct {
@@ -48,10 +52,14 @@ type Admission struct {
 	Storage      *counter.TrafficStorage
 	Bucket       *rate.DynamicBucket
 	Device       *Device
+	Finish       func() // 在调度函数真正返回时执行一次，注销时读写可能尚未结束。
 }
 
 func New(nodeType string, capacity int) *Limiter {
-	return &Limiter{nodeType: nodeType, users: make(map[string]*userState, capacity)}
+	l := &Limiter{nodeType: nodeType, users: make(map[string]*userState, capacity), drained: make(chan struct{})}
+	l.flows.Store(1)
+	l.finish = l.finishFlow
+	return l
 }
 
 func (l *Limiter) Registration(key string) (email string, uid int, ok bool) {
@@ -105,6 +113,14 @@ func (l *Limiter) UnregisterUser(key string) {
 func (l *Limiter) Close() {
 	l.mu.Lock()
 	users := l.users
+	if users == nil {
+		l.mu.Unlock()
+		return
+	}
+	// 摘除节点后仍需按原 UID 结算，包括中断过程中迟到的写入。
+	for key, u := range users {
+		l.Traffic.Retire(key, u.uid)
+	}
 	l.users = nil
 	l.online.Clear()
 	l.mu.Unlock()
@@ -114,6 +130,17 @@ func (l *Limiter) Close() {
 			u.cancel()
 		}
 	}
+	l.finishFlow()
+}
+
+func (l *Limiter) finishFlow() {
+	if l.flows.Add(-1) == 0 {
+		close(l.drained)
+	}
+}
+
+func (l *Limiter) Drained() <-chan struct{} {
+	return l.drained
 }
 
 func (l *Limiter) DrainTraffic(threshold int64, collect func(int, int64, int64)) {
@@ -125,6 +152,28 @@ func (l *Limiter) DrainTraffic(threshold int64, collect func(int, int64, int64))
 		}
 		return 0
 	}, threshold, collect)
+}
+
+// TakeTraffic 普通采集和关闭结算使用同一套 UID 合并规则。
+func (l *Limiter) TakeTraffic(mintraffic int) []panel.UserTraffic {
+	// HTTP 客户端按 UID 写入映射，同一批中的旧连接和新用户必须先合并。
+	var result []panel.UserTraffic
+	indices := make(map[int]int)
+	collect := func(uid int, up, down int64) {
+		if uid == 0 || (up == 0 && down == 0) {
+			return
+		}
+		i, found := indices[uid]
+		if !found {
+			i = len(result)
+			indices[uid] = i
+			result = append(result, panel.UserTraffic{UID: uid})
+		}
+		result[i].Upload += up
+		result[i].Download += down
+	}
+	l.DrainTraffic(int64(mintraffic)*1000, collect)
+	return result
 }
 
 func (u *userState) clearDynamic() {
@@ -240,7 +289,8 @@ func (l *Limiter) Admit(email, ip string, tcp bool) (*Admission, error) {
 	if u.ctx == nil {
 		u.ctx, u.cancel = context.WithCancel(context.Background())
 	}
-	return &Admission{Registration: u.ctx, Storage: l.Traffic.GetCounter(key), Bucket: l.refreshBucket(u), Device: ipDevice}, nil
+	l.flows.Add(1)
+	return &Admission{Registration: u.ctx, Storage: l.Traffic.GetCounter(key), Bucket: l.refreshBucket(u), Device: ipDevice, Finish: l.finish}, nil
 }
 
 type UserIpList struct {
