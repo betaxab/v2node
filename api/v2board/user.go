@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptrace"
 	"strings"
@@ -12,7 +13,6 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 
-	log "github.com/sirupsen/logrus"
 	"github.com/vmihailenco/msgpack/v5"
 )
 
@@ -29,6 +29,7 @@ type UserInfo struct {
 }
 
 type UserListBody struct {
+	ETag  string     `json:"-" msgpack:"-"`
 	Users []UserInfo `json:"users" msgpack:"users"`
 }
 
@@ -36,93 +37,131 @@ type AliveMap struct {
 	Alive map[int]int `json:"alive"`
 }
 
-// GetUserList will pull user from v2board
+// GetUserList 获取完整列表。需要条件请求的调用方通过 FetchUserList 传入已生效版本。
 func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
+	list, err := c.FetchUserList(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	return list.Users, nil
+}
+
+// FetchUserList 仅在 304 时返回 nil。版本由调用方在整批应用成功后保存。
+func (c *Client) FetchUserList(ctx context.Context, etag string) (*UserListBody, error) {
 	const path = "/api/v1/server/UniProxy/user"
-	r, err := c.client.R().
+	req := c.client.R().
 		SetContext(ctx).
-		SetHeader("If-None-Match", c.userEtag).
 		SetHeader("X-Response-Format", "msgpack").
-		SetDoNotParseResponse(true).
-		Get(path)
+		SetDoNotParseResponse(true)
+	if etag != "" {
+		req.SetHeader("If-None-Match", etag)
+	}
+	r, err := req.Get(path)
 	if err != nil {
 		return nil, requestError(err)
 	}
 	if r == nil || r.RawResponse == nil {
-		return nil, fmt.Errorf("received nil response or raw response")
+		return nil, errors.New("missing user list response")
 	}
 	defer r.RawResponse.Body.Close()
-
-	if r.StatusCode() == 304 {
+	if r.StatusCode() == http.StatusNotModified && etag != "" {
 		return nil, nil
 	}
-	userlist := &UserListBody{}
-	if strings.Contains(r.Header().Get("Content-Type"), "application/x-msgpack") {
-		decoder := msgpack.NewDecoder(r.RawResponse.Body)
-		if err := decoder.Decode(userlist); err != nil {
-			return nil, fmt.Errorf("decode user list error: %w", err)
-		}
-	} else {
-		dec := jsontext.NewDecoder(r.RawResponse.Body)
-		for {
-			tok, err := dec.ReadToken()
-			if err != nil {
-				return nil, fmt.Errorf("decode user list error: %w", err)
-			}
-			if tok.Kind() == '"' && tok.String() == "users" {
-				break
-			}
-		}
-		tok, err := dec.ReadToken()
-		if err != nil {
-			return nil, fmt.Errorf("decode user list error: %w", err)
-		}
-		if tok.Kind() != '[' {
-			return nil, fmt.Errorf(`decode user list error: expected "users" array`)
-		}
-		for dec.PeekKind() != ']' {
-			val, err := dec.ReadValue()
-			if err != nil {
-				return nil, fmt.Errorf("decode user list error: read user object: %w", err)
-			}
-			var u UserInfo
-			if err := json.Unmarshal(val, &u); err != nil {
-				return nil, fmt.Errorf("decode user list error: unmarshal user error: %w", err)
-			}
-			userlist.Users = append(userlist.Users, u)
-		}
+	if r.StatusCode() != http.StatusOK {
+		return nil, fmt.Errorf("user list returned HTTP %d", r.StatusCode())
 	}
-	c.userEtag = r.Header().Get("ETag")
-	return userlist.Users, nil
+
+	var list UserListBody
+	if strings.Contains(r.Header().Get("Content-Type"), "application/x-msgpack") {
+		err = decodeUserMessagePack(r.RawResponse.Body, &list)
+	} else {
+		err = json.UnmarshalRead(r.RawResponse.Body, &list)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("decode user list: %w", err)
+	}
+	if list.Users == nil {
+		return nil, errors.New("missing or null users array")
+	}
+	seen := make(map[string]struct{}, len(list.Users))
+	for i, u := range list.Users {
+		if u.Id <= 0 || strings.TrimSpace(u.Uuid) == "" {
+			return nil, fmt.Errorf("invalid user at index %d", i)
+		}
+		if _, ok := seen[u.Uuid]; ok {
+			return nil, fmt.Errorf("duplicate user UUID at index %d", i)
+		}
+		seen[u.Uuid] = struct{}{}
+	}
+	list.ETag = r.Header().Get("ETag")
+	return &list, nil
 }
 
-// GetUserAlive will fetch the alive_ip count for users
-func (c *Client) GetUserAlive(ctx context.Context) (map[int]int, error) {
-	c.AliveMap = &AliveMap{}
-	const path = "/api/v1/server/UniProxy/alivelist"
-	r, err := c.client.R().
-		SetContext(ctx).
-		ForceContentType("application/json").
-		Get(path)
+// 空列表会注销全部用户，必须确认根对象中只有一个 users 字段，且响应完整。
+func decodeUserMessagePack(body io.Reader, list *UserListBody) error {
+	dec := msgpack.NewDecoder(body)
+	n, err := dec.DecodeMapLen()
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, requestError(err)
+		return err
+	}
+	for range n {
+		key, err := dec.DecodeString()
+		if err != nil {
+			return err
 		}
-		log.WithError(requestError(err)).WithField("node_id", c.NodeId).Warn("Get user alive list failed")
-		c.AliveMap.Alive = make(map[int]int)
-		return c.AliveMap.Alive, nil
+		if key != "users" {
+			if err := dec.Skip(); err != nil {
+				return err
+			}
+			continue
+		}
+		if list.Users != nil {
+			return errors.New("duplicate users field")
+		}
+		if err := dec.Decode(&list.Users); err != nil {
+			return err
+		}
+		if list.Users == nil {
+			return errors.New("null users array")
+		}
 	}
-	if r == nil || r.RawResponse == nil || r.StatusCode() >= 399 {
-		c.AliveMap.Alive = make(map[int]int)
-		return c.AliveMap.Alive, nil
+	if _, err := dec.PeekCode(); err != io.EOF {
+		if err != nil {
+			return err
+		}
+		return errors.New("trailing data after user list")
 	}
-	defer r.RawResponse.Body.Close()
-	if err := json.Unmarshal(r.Body(), c.AliveMap); err != nil {
-		fmt.Printf("unmarshal user alive list error: %s", err)
-		c.AliveMap.Alive = make(map[int]int)
-	}
+	return nil
+}
 
-	return c.AliveMap.Alive, nil
+// 默认解码会把 null 转成 0，不能据此解除已有设备限制。
+var rejectNullCount = json.WithUnmarshalers(json.UnmarshalFromFunc(func(dec *jsontext.Decoder, _ *int) error {
+	if dec.PeekKind() == 'n' {
+		return errors.New("null device count")
+	}
+	return errors.ErrUnsupported // 其余值沿用标准整数解码。
+}))
+
+// GetUserAlive 只在收到有效快照时返回非 nil 映射。失败时由节点保留上次结果。
+func (c *Client) GetUserAlive(ctx context.Context) (map[int]int, error) {
+	const path = "/api/v1/server/UniProxy/alivelist"
+	r, err := c.client.R().SetContext(ctx).Get(path)
+	if err != nil {
+		return nil, requestError(err)
+	}
+	if r.StatusCode() != http.StatusOK {
+		return nil, fmt.Errorf("online list returned HTTP %d", r.StatusCode())
+	}
+	var snapshot AliveMap
+	if json.Unmarshal(r.Body(), &snapshot, rejectNullCount) != nil || snapshot.Alive == nil {
+		return nil, errors.New("invalid online list response")
+	}
+	for uid, count := range snapshot.Alive {
+		if uid <= 0 || count < 0 {
+			return nil, errors.New("invalid online user or device count")
+		}
+	}
+	return snapshot.Alive, nil
 }
 
 type UserTraffic struct {
@@ -161,25 +200,32 @@ func (c *Client) ReportUserTraffic(ctx context.Context, userTraffic []UserTraffi
 		}
 		return requestError(err)
 	}
-	if r.StatusCode() != http.StatusOK {
-		return fmt.Errorf("traffic push returned HTTP %d", r.StatusCode())
-	}
-	var ack struct {
-		Data bool `json:"data"`
-	}
-	if json.Unmarshal(r.Body(), &ack) != nil || !ack.Data {
-		return errors.New("traffic push missing data=true confirmation")
-	}
-	return nil
+	return checkReportAck("traffic push", r.StatusCode(), r.Body())
 }
 
 func (c *Client) ReportNodeOnlineUsers(ctx context.Context, data *map[int][]string) error {
 	const path = "/api/v1/server/UniProxy/alive"
-	_, err := c.client.R().
+	r, err := c.client.R().
 		SetContext(ctx).
 		SetBody(data).
-		ForceContentType("application/json").
+		SetResponseBodyLimit(4096).
 		Post(path)
+	if err != nil {
+		return requestError(err)
+	}
+	return checkReportAck("online report", r.StatusCode(), r.Body())
+}
 
-	return requestError(err)
+// 两个上报接口的确认格式相同，重试策略仍由各自的 HTTP 客户端控制。
+func checkReportAck(name string, status int, body []byte) error {
+	if status != http.StatusOK {
+		return fmt.Errorf("%s returned HTTP %d", name, status)
+	}
+	var ack struct {
+		Data bool `json:"data"`
+	}
+	if json.Unmarshal(body, &ack) != nil || !ack.Data {
+		return fmt.Errorf("%s missing data=true confirmation", name)
+	}
+	return nil
 }

@@ -233,3 +233,32 @@ func TestClosedNodeRollsBackInboundRegistration(t *testing.T) {
 		t.Fatalf("inbound registration left behind on a closed node: %v, %+v", err, manager)
 	}
 }
+
+type failSecondAdd struct {
+	*fakeUserManager
+	failed bool
+}
+
+func (m *failSecondAdd) AddUser(ctx context.Context, user *protocol.MemoryUser) error {
+	if len(m.users) == 1 && !m.failed {
+		m.failed = true
+		return context.DeadlineExceeded
+	}
+	return m.fakeUserManager.AddUser(ctx, user)
+}
+
+func TestAddUsersReportsRegisteredPrefix(t *testing.T) {
+	v := newUserLifecycleTestCore()
+	m := &failSecondAdd{fakeUserManager: newFakeUserManager()}
+	defer installUserManagerSeam(t, func(*V2Core, string) (proxy.UserManager, error) { return m, nil })()
+	p := &AddUsersParams{Tag: "a", NodeInfo: &panel.NodeInfo{Type: "trojan"}, Users: []panel.UserInfo{{Id: 1, Uuid: "first"}, {Id: 2, Uuid: "second"}}}
+	n, err := v.AddUsers(p)
+	if err == nil || n != 1 || len(m.users) != 1 {
+		t.Fatalf("registered=%d err=%v users=%d", n, err, len(m.users))
+	}
+	p.Users = p.Users[n:]
+	n, err = v.AddUsers(p)
+	if err != nil || n != 1 || len(m.users) != 2 {
+		t.Fatalf("retry registered=%d err=%v users=%d", n, err, len(m.users))
+	}
+}

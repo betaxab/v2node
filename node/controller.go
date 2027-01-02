@@ -2,7 +2,6 @@ package node
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -21,7 +20,7 @@ type Controller struct {
 	tag                     string
 	limiter                 *limiter.Limiter
 	userList                []panel.UserInfo
-	aliveMap                map[int]int
+	userETag                string
 	conf                    *conf.NodeConfig
 	info                    *panel.NodeInfo
 	reportMu                sync.Mutex
@@ -56,18 +55,16 @@ func (c *Controller) Start(x *core.V2Core) error {
 		node = c.info
 	}
 	// Update user
-	c.userList, err = c.apiClient.GetUserList(context.Background())
+	list, err := c.apiClient.FetchUserList(context.Background(), "")
 	if err != nil {
 		return fmt.Errorf("get user list error: %s", err)
 	}
-	if len(c.userList) == 0 {
-		return errors.New("add users error: not have any user")
-	}
-	c.aliveMap, err = c.apiClient.GetUserAlive(context.Background())
-	if err != nil {
-		return fmt.Errorf("failed to get user alive list: %s", err)
-	}
 	c.tag = node.Tag
+	alive, err := c.apiClient.GetUserAlive(context.Background())
+	if err != nil {
+		log.WithField("tag", c.tag).WithError(err).Warn("Online list unavailable at startup, using local device limits")
+	}
+	received := time.Now()
 
 	if node.Security == panel.Tls {
 		err = c.requestCert()
@@ -80,15 +77,17 @@ func (c *Controller) Start(x *core.V2Core) error {
 	if err != nil {
 		return fmt.Errorf("add new node error: %s", err)
 	}
-	c.limiter = c.server.InitLimiter(c.tag, node.Type, len(c.userList), c.aliveMap)
+	c.limiter = c.server.InitLimiter(c.tag, node.Type, len(list.Users), nil)
+	c.updateAliveList(alive, received)
 	added, err := c.server.AddUsers(&core.AddUsersParams{
 		Tag:      c.tag,
-		Users:    c.userList,
+		Users:    list.Users,
 		NodeInfo: node,
 	})
 	if err != nil {
 		return fmt.Errorf("add users error: %s", err)
 	}
+	c.userList, c.userETag = list.Users, list.ETag
 	log.WithField("tag", c.tag).Infof("Added %d new users", added)
 	c.info = node
 	c.startTasks(node)

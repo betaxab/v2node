@@ -42,10 +42,19 @@ type cachedReader struct {
 
 func (r *cachedReader) Cache(b *buf.Buffer, deadline time.Duration) error {
 	mb, err := r.reader.ReadMultiBufferTimeout(deadline)
-	if err != nil {
-		return err
-	}
 	r.Lock()
+	defer r.Unlock()
+	// 嗅探可能先读到末段，再读到结束信号。回放缓存后仍要交付该信号。
+	// 读取超时只结束本轮等待，后续转发仍需接收迟到的数据。
+	if err != nil {
+		if err != buf.ErrReadTimeout {
+			r.reader = terminalReader{err}
+		}
+		if mb.IsEmpty() {
+			buf.ReleaseMulti(mb)
+			return err
+		}
+	}
 	if !mb.IsEmpty() {
 		r.cache, _ = buf.MergeMulti(r.cache, mb)
 	}
@@ -53,7 +62,6 @@ func (r *cachedReader) Cache(b *buf.Buffer, deadline time.Duration) error {
 	rawBytes := b.Extend(min(r.cache.Len(), b.Cap()))
 	n := r.cache.Copy(rawBytes)
 	b.Resize(0, int32(n))
-	r.Unlock()
 	return nil
 }
 
@@ -93,8 +101,9 @@ func (r *cachedReader) Interrupt() {
 	if r.cache != nil {
 		r.cache = buf.ReleaseMulti(r.cache)
 	}
+	p, ok := r.reader.(*pipe.Reader)
 	r.Unlock()
-	if p, ok := r.reader.(*pipe.Reader); ok {
+	if ok {
 		p.Interrupt()
 	}
 }
@@ -403,20 +412,23 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, netw
 	}
 
 	contentResult, contentErr := func() (SniffResult, error) {
-		cacheDeadline := 200 * time.Millisecond
+		deadline := time.Now().Add(200 * time.Millisecond)
+		if end, ok := ctx.Deadline(); ok && end.Before(deadline) {
+			deadline = end
+		}
 		totalAttempt := 0
 		for {
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			default:
-				cachingStartingTimeStamp := time.Now()
-				err := cReader.Cache(payload, cacheDeadline)
-				if err != nil {
+				remaining := time.Until(deadline)
+				if remaining <= 0 {
+					return nil, errSniffingTimeout
+				}
+				if err := cReader.Cache(payload, remaining); err != nil {
 					return nil, err
 				}
-				cachingTimeElapsed := time.Since(cachingStartingTimeStamp)
-				cacheDeadline -= cachingTimeElapsed
 
 				if !payload.IsEmpty() {
 					result, err := sniffer.Sniff(ctx, payload.Bytes(), network)
@@ -431,7 +443,7 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, netw
 				} else {
 					totalAttempt++
 				}
-				if totalAttempt >= 2 || cacheDeadline <= 0 {
+				if totalAttempt >= 2 {
 					return nil, errSniffingTimeout
 				}
 			}

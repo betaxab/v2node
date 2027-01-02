@@ -3,10 +3,14 @@ package node
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"time"
 
 	log "github.com/sirupsen/logrus"
 	panel "github.com/wyx2685/v2node/api/v2board"
+	"github.com/wyx2685/v2node/common/format"
+	"github.com/wyx2685/v2node/core"
 )
 
 func (c *Controller) reportUserTrafficTask(ctx context.Context) error {
@@ -43,7 +47,7 @@ func (c *Controller) reportUserTrafficTask(ctx context.Context) error {
 			data[online.UID] = append(data[online.UID], online.IP)
 		}
 		if err := c.apiClient.ReportNodeOnlineUsers(ctx, &data); err != nil {
-			log.WithFields(log.Fields{"tag": c.tag, "err": err}).Info("Report online users failed")
+			log.WithFields(log.Fields{"tag": c.tag, "err": err}).Warn("Report online users failed")
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return err
 			}
@@ -119,26 +123,75 @@ func mergeTraffic(pending, fresh []panel.UserTraffic) []panel.UserTraffic {
 	return pending
 }
 
+type userManager interface {
+	DelUsers([]panel.UserInfo, string, *panel.NodeInfo) error
+	AddUsers(*core.AddUsersParams) (int, error)
+}
+
+// 仅由串行轮询任务调用。失败后面板可能已经回滚到原版本，下一轮必须无条件拉取。
+func (c *Controller) applyUserList(server userManager, list *panel.UserListBody) error {
+	deleted, added, modified := compareUserList(c.userList, list.Users)
+	c.userETag = ""
+	if len(deleted) > 0 {
+		if err := server.DelUsers(deleted, c.tag, c.info); err != nil {
+			c.recordRemoved(deleted)
+			return fmt.Errorf("delete users: %w", err)
+		}
+	}
+	if len(added) > 0 {
+		n, err := server.AddUsers(&core.AddUsersParams{Tag: c.tag, NodeInfo: c.info, Users: added})
+		if err != nil {
+			c.recordRemoved(deleted)
+			c.userList = append(c.userList, added[:n]...)
+			return fmt.Errorf("add users (%d/%d): %w", n, len(added), err)
+		}
+	}
+	if len(modified) > 0 {
+		c.limiter.UpdateLimits(c.tag, modified)
+	}
+	c.userList, c.userETag = list.Users, list.ETag
+	log.WithField("tag", c.tag).Infof("%d user deleted, %d user added, %d user modified", len(deleted), len(added), len(modified))
+	return nil
+}
+
+// 只在批量更新失败时核对实际移除的注册，保留尚未执行的删除和限速变更供下轮比较。
+func (c *Controller) recordRemoved(deleted []panel.UserInfo) {
+	if len(deleted) == 0 {
+		return
+	}
+	removed := make(map[string]struct{}, len(deleted))
+	for _, u := range deleted {
+		_, uid, ok := c.limiter.Registration(format.UserTag(c.tag, u.Uuid))
+		if !ok || uid != u.Id {
+			removed[u.Uuid] = struct{}{}
+		}
+	}
+	c.userList = slices.DeleteFunc(c.userList, func(u panel.UserInfo) bool {
+		_, ok := removed[u.Uuid]
+		return ok
+	})
+}
+
 func compareUserList(old, new []panel.UserInfo) (deleted, added, modified []panel.UserInfo) {
-	oldMap := make(map[string]panel.UserInfo, len(old))
-	for _, u := range old {
-		oldMap[u.Uuid] = u
+	oldMap := make(map[string]int, len(old))
+	for i, u := range old {
+		oldMap[u.Uuid] = i
 	}
 
 	for _, u := range new {
 		// 同一 UUID 更换 UID 时保留旧记录，先结算原用户，再注册新用户。
-		if o, ok := oldMap[u.Uuid]; !ok || o.Id != u.Id {
+		if i, ok := oldMap[u.Uuid]; !ok || old[i].Id != u.Id {
 			added = append(added, u)
 		} else {
-			if o.SpeedLimit != u.SpeedLimit || o.DeviceLimit != u.DeviceLimit {
+			if old[i].SpeedLimit != u.SpeedLimit || old[i].DeviceLimit != u.DeviceLimit {
 				modified = append(modified, u)
 			}
 			delete(oldMap, u.Uuid)
 		}
 	}
 
-	for _, o := range oldMap {
-		deleted = append(deleted, o)
+	for _, i := range oldMap {
+		deleted = append(deleted, old[i])
 	}
 
 	return deleted, added, modified

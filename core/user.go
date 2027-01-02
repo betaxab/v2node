@@ -81,6 +81,7 @@ func (vc *V2Core) GetUserTrafficSlice(tag string, mintraffic int) ([]panel.UserT
 	return node.TakeTraffic(mintraffic), nil
 }
 
+// AddUsers 返回已在入站和调度器中注册成功的前缀长度，包括中途失败的情况。
 func (v *V2Core) AddUsers(p *AddUsersParams) (added int, err error) {
 	v.userMu.Lock()
 	defer v.userMu.Unlock()
@@ -113,11 +114,11 @@ func (v *V2Core) AddUsers(p *AddUsersParams) (added int, err error) {
 	node := v.dispatcher.EnsureNode(p.Tag, p.NodeInfo.Type, len(users))
 	for i, u := range users {
 		if _, _, ok := node.Registration(u.Email); ok {
-			return 0, fmt.Errorf("user %s already registered", u.Email)
+			return i, fmt.Errorf("user at index %d already registered", i)
 		}
 		mUser, err := u.ToMemoryUser()
 		if err != nil {
-			return 0, err
+			return i, err
 		}
 		v.generation++
 		mUser.Email = format.RegistrationEmail(u.Email, v.generation)
@@ -125,7 +126,7 @@ func (v *V2Core) AddUsers(p *AddUsersParams) (added int, err error) {
 		err = man.AddUser(ctx, mUser)
 		cancel()
 		if err != nil {
-			return 0, err
+			return i, err
 		}
 		if err := node.RegisterUser(mUser.Email, p.Users[i]); err != nil {
 			// 节点可能在 Xray 添加用户期间关闭，不能留下只有入站可见的注册。
@@ -133,9 +134,9 @@ func (v *V2Core) AddUsers(p *AddUsersParams) (added int, err error) {
 			removeErr := man.RemoveUser(ctx, mUser.Email)
 			cancel()
 			if removeErr != nil {
-				return 0, fmt.Errorf("register user: %w, rollback: %w", err, removeErr)
+				return i, fmt.Errorf("register user: %w, rollback: %w", err, removeErr)
 			}
-			return 0, err
+			return i, err
 		}
 	}
 	return len(users), nil

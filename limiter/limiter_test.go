@@ -310,3 +310,32 @@ func TestStaleDynamicLimitExpiry(t *testing.T) {
 		t.Fatal("old expiry affected new registration")
 	}
 }
+
+func TestAliveExpiryDuringRefreshAndClose(t *testing.T) {
+	l := New("tuic", 1)
+	email := registerUser(t, l, panel.UserInfo{Id: 7, Uuid: "one", DeviceLimit: 1}, 1)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 100 {
+				l.UpdateAliveListFor(map[int]int{7: 1}, time.Nanosecond)
+				if a, err := l.Admit(email, "192.0.2.1", true); err == nil {
+					a.Device.Release()
+					a.Finish()
+				}
+			}
+		})
+	}
+	wg.Wait()
+	l.UpdateAliveListFor(map[int]int{7: 1}, time.Hour)
+	if _, err := l.Admit(email, "192.0.2.2", true); err == nil {
+		t.Fatal("fresh snapshot lost")
+	}
+	l.Close()
+	l.UpdateAliveListFor(map[int]int{7: 1}, time.Hour)
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if l.aliveTimer != nil || l.aliveList != nil {
+		t.Fatal("closed limiter retained snapshot or timer")
+	}
+}

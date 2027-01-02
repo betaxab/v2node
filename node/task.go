@@ -8,7 +8,6 @@ import (
 	log "github.com/sirupsen/logrus"
 	panel "github.com/wyx2685/v2node/api/v2board"
 	"github.com/wyx2685/v2node/common/task"
-	vCore "github.com/wyx2685/v2node/core"
 )
 
 func (c *Controller) startTasks(node *panel.NodeInfo) {
@@ -79,7 +78,7 @@ func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 	log.WithField("tag", c.tag).Debug("Node info no change")
 
 	// get user info
-	newU, err := c.apiClient.GetUserList(ctx)
+	list, err := c.apiClient.FetchUserList(ctx, c.userETag)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return err
@@ -90,59 +89,40 @@ func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 		}).Error("Get user list failed")
 		return nil
 	}
-	// get user alive
-	newA, err := c.apiClient.GetUserAlive(ctx)
+	// 在线数请求可能超时，先独立应用已经完整收到的用户列表。
+	if list != nil {
+		if err := c.applyUserList(c.server, list); err != nil {
+			log.WithField("tag", c.tag).WithError(err).Error("Apply user list failed")
+		}
+	}
+	alive, err := c.apiClient.GetUserAlive(ctx)
 	if err != nil {
+		if ctx.Err() == nil {
+			log.WithField("tag", c.tag).WithError(err).Warn("Online list unavailable, snapshot not refreshed")
+		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return err
 		}
-		log.WithFields(log.Fields{
-			"tag": c.tag,
-			"err": err,
-		}).Error("Get alive list failed")
 		return nil
 	}
-
-	// update alive list
-	if newA != nil {
-		c.limiter.UpdateAliveList(newA)
-	}
-	// node no changed, check users
-	if len(newU) == 0 {
-		log.WithField("tag", c.tag).Debug("User list no change")
-		return nil
-	}
-	deleted, added, modified := compareUserList(c.userList, newU)
-	if len(deleted) > 0 {
-		// have deleted users
-		err = c.server.DelUsers(deleted, c.tag, c.info)
-		if err != nil {
-			log.WithFields(log.Fields{
-				"tag": c.tag,
-				"err": err,
-			}).Error("Delete users failed")
-			return nil
-		}
-	}
-	if len(added) > 0 {
-		// have added users
-		_, err = c.server.AddUsers(&vCore.AddUsersParams{
-			Tag:      c.tag,
-			NodeInfo: c.info,
-			Users:    added,
-		})
-		if err != nil {
-			log.WithFields(log.Fields{
-				"tag": c.tag,
-				"err": err,
-			}).Error("Add users failed")
-			return nil
-		}
-	}
-	if len(modified) > 0 {
-		c.limiter.UpdateLimits(c.tag, modified)
-	}
-	c.userList = newU
-	log.WithField("tag", c.tag).Infof("%d user deleted, %d user added, %d user modified", len(deleted), len(added), len(modified))
+	c.updateAliveList(alive, time.Now())
 	return nil
+}
+
+// 从成功接收快照起算，预留下次轮询间隔和面板在线 IP 缓存的 120 秒有效期。
+// 启动时申请证书可能耗时较长，不能给已经过期的快照重新计时。
+func (c *Controller) updateAliveList(alive map[int]int, received time.Time) {
+	if alive == nil {
+		return
+	}
+	if len(alive) == 0 {
+		c.limiter.UpdateAliveList(nil)
+		return
+	}
+	remaining := c.info.PullInterval + 2*time.Minute - time.Since(received)
+	if remaining <= 0 {
+		c.limiter.UpdateAliveList(nil)
+		return
+	}
+	c.limiter.UpdateAliveListFor(alive, remaining)
 }

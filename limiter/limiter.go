@@ -20,6 +20,7 @@ type Limiter struct {
 	nodeType   string
 	SpeedLimit int // Mbps
 	aliveList  map[int]int
+	aliveTimer *time.Timer
 	online     sync.Map // *userState -> struct{}，仅索引需要轮换的用户
 	Traffic    counter.TrafficCounter
 	flows      atomic.Int64 // 每个调度持有一个引用，节点开放准入期间再持有一个。
@@ -122,6 +123,7 @@ func (l *Limiter) Close() {
 		l.Traffic.Retire(key, u.uid)
 	}
 	l.users = nil
+	l.clearAliveLocked()
 	l.online.Clear()
 	l.mu.Unlock()
 	for _, u := range users {
@@ -228,9 +230,43 @@ func (l *Limiter) expireLimit(u *userState, d *dynamicLimit) {
 }
 
 func (l *Limiter) UpdateAliveList(alive map[int]int) {
+	l.UpdateAliveListFor(alive, 0)
+}
+
+func (l *Limiter) clearAliveLocked() {
+	if l.aliveTimer != nil {
+		l.aliveTimer.Stop()
+		l.aliveTimer = nil
+	}
+	l.aliveList = nil
+}
+
+// UpdateAliveListFor 每个节点最多保留一个过期计时器。准入无需读取时钟。
+// ttl 为零时由调用方管理快照寿命。有效空快照立即移除旧限制。
+func (l *Limiter) UpdateAliveListFor(alive map[int]int, ttl time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.users == nil {
+		return
+	}
+	l.clearAliveLocked()
+	if len(alive) == 0 {
+		return
+	}
 	l.aliveList = alive
+	if ttl > 0 {
+		var timer *time.Timer
+		timer = time.AfterFunc(ttl, func() {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			// Stop 无法撤回已经启动的回调，旧计时器不能清掉新快照。
+			if l.aliveTimer == timer {
+				l.aliveList = nil
+				l.aliveTimer = nil
+			}
+		})
+		l.aliveTimer = timer
+	}
 }
 
 func (l *Limiter) UpdateLimits(tag string, modified []panel.UserInfo) {
