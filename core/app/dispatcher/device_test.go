@@ -72,6 +72,10 @@ func TestDeviceAcrossReports(t *testing.T) {
 }
 
 func TestDispatchDeviceLifetime(t *testing.T) {
+	compareDispatchers(t, checkDispatchDeviceLifetime)
+}
+
+func checkDispatchDeviceLifetime(t *testing.T, variant dispatcherVariant) {
 	for _, path := range []string{"Dispatch", "DispatchLink"} {
 		t.Run(path, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -82,12 +86,13 @@ func TestDispatchDeviceLifetime(t *testing.T) {
 				dest := net.TCPDestination(net.LocalHostIP, 443)
 				email := format.RegistrationEmail("a|one", 1)
 				ctx := session.ContextWithInbound(t.Context(), &session.Inbound{Tag: "a", Source: dest, User: &protocol.MemoryUser{Email: email}})
+				dispatch := variant.make(t, d)
 				go func() {
 					if path == "Dispatch" {
-						if _, err := d.Dispatch(ctx, dest); err != nil {
+						if _, err := dispatch.Dispatch(ctx, dest); err != nil {
 							t.Error(err)
 						}
-					} else if err := d.DispatchLink(ctx, dest, &transport.Link{}); err != nil {
+					} else if err := dispatch.DispatchLink(ctx, dest, &transport.Link{}); err != nil {
 						t.Error(err)
 					}
 				}()

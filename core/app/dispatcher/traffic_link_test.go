@@ -50,6 +50,10 @@ func (r testRouter) PickRoute(ctx routing.Context) (routing.Route, error) {
 }
 
 func TestBothDispatchPaths(t *testing.T) {
+	compareDispatchers(t, checkBothDispatchPaths)
+}
+
+func checkBothDispatchPaths(t *testing.T, variant dispatcherVariant) {
 	d := &DefaultDispatcher{ohm: testOutbounds{}, router: testRouter{t: t}}
 	const key = "a|one"
 	registered := &protocol.MemoryUser{Email: format.RegistrationEmail(key, 1), Account: &hyaccount.MemoryAccount{Auth: "11111111-1111-0000-8111-111111111111"}}
@@ -64,6 +68,7 @@ func TestBothDispatchPaths(t *testing.T) {
 	if user == nil || user == registered || user.Email != registered.Email {
 		t.Fatal("expected a derived Hysteria2 user")
 	}
+	dispatch := variant.make(t, d)
 	dest := net.UDPDestination(net.LocalHostIP, 1234)
 	var wg sync.WaitGroup
 	start := make(chan struct{})
@@ -88,7 +93,7 @@ func TestBothDispatchPaths(t *testing.T) {
 				return
 			}
 			link := &transport.Link{Reader: buf.NewReader(bytes.NewReader([]byte("abc"))), Writer: buf.NewWriter(io.Discard)}
-			if err := d.DispatchLink(ctx, dest, link); err != nil {
+			if err := dispatch.DispatchLink(ctx, dest, link); err != nil {
 				t.Error(err)
 				return
 			}
@@ -127,6 +132,10 @@ func TestBothDispatchPaths(t *testing.T) {
 }
 
 func TestUnlimitedLinksKeepSplice(t *testing.T) {
+	compareDispatchers(t, checkUnlimitedLinksKeepSplice)
+}
+
+func checkUnlimitedLinksKeepSplice(t *testing.T, variant dispatcherVariant) {
 	d := testLinks(t, nil)
 	node := d.Node("a")
 	dest := net.TCPDestination(net.LocalHostIP, 443)
@@ -162,7 +171,7 @@ func TestUnlimitedLinksKeepSplice(t *testing.T) {
 			check(down.Writer, splice)
 		}}
 		link := &transport.Link{Reader: buf.NewReader(bytes.NewReader(nil)), Writer: buf.NewWriter(io.Discard)}
-		if err := d.DispatchLink(ctx, dest, link); err != nil {
+		if err := variant.make(t, d).DispatchLink(ctx, dest, link); err != nil {
 			t.Fatal(err)
 		}
 		if binding.Registration.Err() != nil {
@@ -180,6 +189,10 @@ func TestUnlimitedLinksKeepSplice(t *testing.T) {
 }
 
 func TestChangeLimitOnEstablishedLinks(t *testing.T) {
+	compareDispatchers(t, checkChangeLimitOnEstablishedLinks)
+}
+
+func checkChangeLimitOnEstablishedLinks(t *testing.T, variant dispatcherVariant) {
 	synctest.Test(t, func(t *testing.T) {
 		d := testLinks(t, nil)
 		node := d.Node("a")
@@ -216,7 +229,7 @@ func TestChangeLimitOnEstablishedLinks(t *testing.T) {
 			}
 		}}
 		link := &transport.Link{Reader: buf.NewReader(bytes.NewReader(make([]byte, 1250))), Writer: buf.NewWriter(io.Discard)}
-		if err := d.DispatchLink(ctx, dest, link); err != nil {
+		if err := variant.make(t, d).DispatchLink(ctx, dest, link); err != nil {
 			t.Fatal(err)
 		}
 		if node.Traffic.GetUpCount("a|one") != 2500 || node.Traffic.GetDownCount("a|one") != 2500 {

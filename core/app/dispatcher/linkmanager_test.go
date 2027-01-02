@@ -79,6 +79,10 @@ func checkRetiredUpload(t *testing.T, node *limiter.Limiter, want int64) {
 }
 
 func TestDispatchCancelsBothPipes(t *testing.T) {
+	compareDispatchers(t, checkDispatchCancelsBothPipes)
+}
+
+func checkDispatchCancelsBothPipes(t *testing.T, variant dispatcherVariant) {
 	started, finished := make(chan struct{}), make(chan struct{})
 	d := testLinks(t, func(ctx context.Context, link *transport.Link) {
 		defer close(finished)
@@ -97,7 +101,7 @@ func TestDispatchCancelsBothPipes(t *testing.T) {
 	})
 	dest := net.TCPDestination(net.LocalHostIP, 443)
 	in := &session.Inbound{Tag: "a", Source: dest, User: &protocol.MemoryUser{Email: format.RegistrationEmail("a|one", 1)}}
-	l, err := d.Dispatch(session.ContextWithInbound(t.Context(), in), dest)
+	l, err := variant.make(t, d).Dispatch(session.ContextWithInbound(t.Context(), in), dest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,6 +139,10 @@ func (c *testPacketConn) ReadPacket() ([]byte, net.Destination, error) {
 func (*testPacketConn) WritePacket([]byte, net.Destination) error { return nil }
 
 func TestTUICBlockedUDPRead(t *testing.T) {
+	compareDispatchers(t, checkTUICBlockedUDPRead)
+}
+
+func checkTUICBlockedUDPRead(t *testing.T, variant dispatcherVariant) {
 	a, b := stdnet.Pipe()
 	defer b.Close()
 	defer a.Close()
@@ -157,9 +165,10 @@ func TestTUICBlockedUDPRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
+	dispatch := variant.make(t, d)
 	go func() {
 		defer close(done)
-		if err := server.Process(ctx, net.Network_TCP, conn, d); err != nil {
+		if err := server.Process(ctx, net.Network_TCP, conn, dispatch); err != nil {
 			t.Error(err)
 		}
 	}()
@@ -214,6 +223,10 @@ func TestRegistrationCancellationIsolation(t *testing.T) {
 }
 
 func TestDispatchLinkLeavesUnrelatedConnectionOpen(t *testing.T) {
+	compareDispatchers(t, checkDispatchLinkLeavesUnrelatedConnectionOpen)
+}
+
+func checkDispatchLinkLeavesUnrelatedConnectionOpen(t *testing.T, variant dispatcherVariant) {
 	a, b := stdnet.Pipe()
 	defer a.Close()
 	defer b.Close()
@@ -222,12 +235,13 @@ func TestDispatchLinkLeavesUnrelatedConnectionOpen(t *testing.T) {
 	dest := net.TCPDestination(net.LocalHostIP, 443)
 	conn := &testPacketConn{Conn: a, user: &protocol.MemoryUser{Email: format.RegistrationEmail("a|two", 2)}}
 	in := &session.Inbound{Tag: "a", Source: dest, Conn: conn, User: &protocol.MemoryUser{Email: format.RegistrationEmail("a|one", 1)}}
+	dispatch := variant.make(t, d)
 	go func() {
 		defer close(done)
 		reader, writer := io.Pipe()
 		defer reader.Close()
 		defer writer.Close()
-		err := d.DispatchLink(session.ContextWithInbound(t.Context(), in), dest, &transport.Link{Reader: buf.NewReader(reader), Writer: buf.NewWriter(writer)})
+		err := dispatch.DispatchLink(session.ContextWithInbound(t.Context(), in), dest, &transport.Link{Reader: buf.NewReader(reader), Writer: buf.NewWriter(writer)})
 		if err != nil {
 			t.Error(err)
 		}
