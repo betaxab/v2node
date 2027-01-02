@@ -185,7 +185,8 @@ func TestRegistrationCancellationIsolation(t *testing.T) {
 	}
 	other := bind(format.RegistrationEmail("a|two", 2))
 	completed := make(chan struct{})
-	_, release := bindLink(old, t.Context(), func() { close(completed) })
+	finished := bind(format.RegistrationEmail("a|one", 1))
+	_, release := bindLink(finished, t.Context(), func() { close(completed) })
 	release()
 	interrupted := make(chan struct{})
 	ctx, release := bindLink(old, t.Context(), func() { close(interrupted) })

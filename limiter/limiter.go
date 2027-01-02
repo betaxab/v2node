@@ -3,7 +3,6 @@ package limiter
 import (
 	"context"
 	"errors"
-	"strings"
 	"sync"
 	"time"
 
@@ -20,8 +19,7 @@ type Limiter struct {
 	nodeType   string
 	SpeedLimit int // Mbps
 	aliveList  map[int]int
-	online     sync.Map // TagUUID -> map[IP]UID，由对应用户锁保护
-	previous   sync.Map // IP -> UID
+	online     sync.Map // *userState -> struct{}，仅索引需要轮换的用户
 	Traffic    counter.TrafficCounter
 }
 
@@ -35,6 +33,7 @@ type userState struct {
 	speedLimit  int
 	deviceLimit int
 	dynamic     *dynamicLimit
+	devices     *deviceSet
 }
 
 type dynamicLimit struct {
@@ -48,6 +47,7 @@ type Admission struct {
 	Registration context.Context
 	Storage      *counter.TrafficStorage
 	Bucket       *rate.DynamicBucket
+	Device       *Device
 }
 
 func New(nodeType string, capacity int) *Limiter {
@@ -87,7 +87,7 @@ func (l *Limiter) removeLocked(key string) context.CancelFunc {
 	}
 	delete(l.users, key)
 	u.clearDynamic()
-	l.online.Delete(key)
+	l.online.Delete(u)
 	delete(l.aliveList, u.uid)
 	l.Traffic.Retire(key, u.uid)
 	return u.cancel
@@ -106,6 +106,7 @@ func (l *Limiter) Close() {
 	l.mu.Lock()
 	users := l.users
 	l.users = nil
+	l.online.Clear()
 	l.mu.Unlock()
 	for _, u := range users {
 		u.clearDynamic()
@@ -229,53 +230,17 @@ func (l *Limiter) Admit(email, ip string, tcp bool) (*Admission, error) {
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	var ipDevice *Device
 	if tcp || l.nodeType == "hysteria2" || l.nodeType == "tuic" {
-		if !l.recordIP(key, strings.TrimPrefix(ip, "::ffff:"), u) {
+		ipDevice = l.recordIP(u, normalizeIP(ip))
+		if ipDevice == nil {
 			return nil, errors.New("Limited " + key + " by conn or ip")
 		}
 	}
 	if u.ctx == nil {
 		u.ctx, u.cancel = context.WithCancel(context.Background())
 	}
-	return &Admission{Registration: u.ctx, Storage: l.Traffic.GetCounter(key), Bucket: l.refreshBucket(u)}, nil
-}
-
-// 调用方持节点读锁和用户锁。只记录通过准入的 IP，保留上一轮在线设备的判断规则。
-func (l *Limiter) recordIP(key, ip string, u *userState) bool {
-	value, _ := l.online.Load(key)
-	ips, _ := value.(map[string]int)
-	if _, ok := ips[ip]; ok {
-		return true
-	}
-	if uid, ok := l.previous.Load(ip); ok {
-		if uid == u.uid {
-			l.previous.Delete(ip)
-		}
-	} else if u.deviceLimit > 0 && u.deviceLimit <= l.aliveList[u.uid] {
-		return false
-	}
-	if ips == nil {
-		ips = make(map[string]int)
-		l.online.Store(key, ips)
-	}
-	ips[ip] = u.uid
-	return true
-}
-
-func (l *Limiter) GetOnlineDevice() (*[]panel.OnlineUser, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	var onlineUser []panel.OnlineUser
-	l.previous.Clear()
-	l.online.Range(func(key, value any) bool {
-		for ip, uid := range value.(map[string]int) {
-			l.previous.Store(ip, uid)
-			onlineUser = append(onlineUser, panel.OnlineUser{UID: uid, IP: ip})
-		}
-		return true
-	})
-	l.online.Clear()
-	return &onlineUser, nil
+	return &Admission{Registration: u.ctx, Storage: l.Traffic.GetCounter(key), Bucket: l.refreshBucket(u), Device: ipDevice}, nil
 }
 
 type UserIpList struct {

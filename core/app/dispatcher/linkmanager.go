@@ -48,7 +48,10 @@ func bindLink(l *limiter.Admission, parent context.Context, interrupt func()) (c
 		return parent, func() {}
 	}
 	ctx, cancel := context.WithCancel(parent)
+	// stop 成功和注销回调只会执行其中一条释放路径。仅保留共享 IP 引用。
+	device := l.Device
 	stop := context.AfterFunc(l.Registration, func() {
+		device.Release()
 		cancel()
 		interrupt()
 	})
@@ -56,7 +59,9 @@ func bindLink(l *limiter.Admission, parent context.Context, interrupt func()) (c
 		cancel()
 	}
 	return ctx, func() {
-		stop()
+		if stop() {
+			device.Release()
+		}
 		cancel()
 	}
 }
